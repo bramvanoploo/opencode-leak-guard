@@ -9,7 +9,9 @@ import {
   installCompanionPlugins,
   type CompanionPluginId,
   type LoadedPluginInfo,
+  type TriadPluginId,
 } from "./companions.js";
+import { createPluginUpdateTracker, UPDATE_CHECK_INTERVAL_MS } from "./plugin-updates.js";
 import {
   applyPresetToConfig,
   cloneConfig,
@@ -26,6 +28,8 @@ import { LeakGuardRpc, type LeakGuardStatusPayload } from "./rpc.js";
 export interface LeakGuardPluginDeps {
   env?: NodeJS.ProcessEnv;
   installPlugin?: (packageName: string) => Promise<void>;
+  updatePlugin?: (packageName: string) => Promise<void>;
+  fetchLatestVersion?: (packageName: string) => Promise<string | undefined>;
 }
 
 export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
@@ -57,16 +61,25 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         }
       };
 
+      const updateTracker = createPluginUpdateTracker("opencode-leak-guard", {
+        env,
+        fetchLatestVersion: deps.fetchLatestVersion,
+        updatePlugin: deps.updatePlugin,
+      });
+
       const buildStatus = async (): Promise<LeakGuardStatusPayload> => {
+        const loadedPlugins = await getLoadedPlugins();
         const audit = auditOpenCodeConfigs(
           loaded.paths.openCodeGlobalConfigPath,
           loaded.paths.openCodeProjectConfigPath,
         );
-        const companions = detectCompanionPlugins(
-          await getLoadedPlugins(),
+        const rawCompanions = detectCompanionPlugins(
+          loadedPlugins,
           loaded.paths.openCodeGlobalConfigPath,
           loaded.paths.openCodeProjectConfigPath,
         );
+        const companions = updateTracker.enrichCompanions(rawCompanions, loadedPlugins);
+        const selfUpdate = updateTracker.getSelfStatus(loadedPlugins);
         return {
           enabled: currentConfig.enabled,
           configPath: loaded.paths.globalConfigPath,
@@ -77,8 +90,19 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           config: cloneConfig(currentConfig),
           audit,
           companions,
+          selfUpdate,
         };
       };
+
+      // Silent periodic update check (never emits notifications).
+      const runSilentUpdateCheck = () => {
+        void getLoadedPlugins()
+          .then((plugins) => updateTracker.checkAll(plugins))
+          .catch(() => {});
+      };
+      runSilentUpdateCheck();
+      const updateTimer = setInterval(runSilentUpdateCheck, UPDATE_CHECK_INTERVAL_MS);
+      updateTimer.unref?.();
 
       const reloadAll = async () => {
         await Promise.all([
@@ -228,6 +252,19 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
             status: await buildStatus(),
           };
         },
+        async checkUpdates() {
+          await updateTracker.checkAll(await getLoadedPlugins(), true);
+          return buildStatus();
+        },
+        async updatePlugin(input: unknown) {
+          const { id } = input as { id: TriadPluginId | "all" };
+          const result = await updateTracker.updateTarget(id, await getLoadedPlugins());
+          return {
+            ok: result.ok,
+            message: result.message,
+            status: await buildStatus(),
+          };
+        },
         async logs(input: unknown) {
           const { filter } = (input ?? {}) as { filter?: string };
           const effectiveFilter = (filter ?? "all") as AuditLogFilter;
@@ -262,6 +299,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
       );
 
       return async () => {
+        clearInterval(updateTimer);
         const reg = rpcReg as { unregister?: () => Promise<void> | void } | undefined;
         await reg?.unregister?.();
         for (const registration of hookRegistrations) {

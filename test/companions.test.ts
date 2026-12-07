@@ -11,6 +11,12 @@ import {
   installCompanionPlugins,
   matchesCompanionSpec,
 } from "../src/companions.js";
+import {
+  compareSemver,
+  createPluginUpdateTracker,
+  isNewerVersion,
+  UPDATE_CHECK_INTERVAL_MS,
+} from "../src/plugin-updates.js";
 
 test("matchesCompanionSpec recognizes npm, versioned, and local path specs", () => {
   const sandboxDef = COMPANION_PLUGINS[0]!;
@@ -203,6 +209,81 @@ test("defaultInstallOpenCodePlugin shells out to the opencode CLI", async () => 
     await assert.rejects(() => defaultInstallOpenCodePlugin("@bramvanoploo/opencode-sandbox"), /Command failed/);
   } finally {
     process.env.PATH = originalPath;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("compareSemver and isNewerVersion compare semantic versions accurately", () => {
+  assert.equal(isNewerVersion("0.6.0", "0.5.2"), true);
+  assert.equal(isNewerVersion("1.0.0", "1.0.0-beta.1"), true);
+  assert.equal(isNewerVersion("0.5.2", "0.5.2"), false);
+  assert.equal(isNewerVersion("0.5.1", "0.5.2"), false);
+  assert.equal(compareSemver("v1.2.3", "1.2.3"), 0);
+});
+
+test("createPluginUpdateTracker checks periodically, enriches companions, and updates plugins", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-upd-"));
+  const sandboxDir = join(root, "opencode-sandbox");
+  mkdirSync(sandboxDir, { recursive: true });
+  writeFileSync(join(sandboxDir, "package.json"), JSON.stringify({ version: "0.8.0" }), "utf8");
+
+  try {
+    let nowMs = 1_000_000;
+    let fetchCalls = 0;
+    const updatedPackages: string[] = [];
+
+    const tracker = createPluginUpdateTracker("opencode-leak-guard", {
+      selfVersion: "0.5.2",
+      now: () => nowMs,
+      env: { XDG_CACHE_HOME: root, XDG_CONFIG_HOME: root },
+      fetchLatestVersion: async (pkg) => {
+        fetchCalls++;
+        if (pkg === "@bramvanoploo/opencode-leak-guard") return "0.6.0";
+        if (pkg === "@bramvanoploo/opencode-sandbox") return "0.8.1";
+        return undefined;
+      },
+      updatePlugin: async (pkg) => {
+        updatedPackages.push(pkg);
+      },
+    });
+
+    const loaded = [
+      { id: "opencode-sandbox", source: { type: "local", path: sandboxDir }, state: { status: "active" } },
+    ];
+
+    await tracker.checkAll(loaded);
+    assert.equal(fetchCalls, 2);
+
+    // Within TTL window, checkAll does not re-fetch.
+    nowMs += 1000;
+    await tracker.checkAll(loaded);
+    assert.equal(fetchCalls, 2);
+
+    // After TTL window, checkAll refreshes.
+    nowMs += UPDATE_CHECK_INTERVAL_MS + 1;
+    await tracker.checkAll(loaded);
+    assert.equal(fetchCalls, 4);
+
+    const self = tracker.getSelfStatus(loaded);
+    assert.equal(self.updateAvailable, true);
+    assert.equal(self.installedVersion, "0.5.2");
+    assert.equal(self.latestVersion, "0.6.0");
+
+    const baseCompanions = detectCompanionPlugins(loaded, "/nonexistent/a.json", "/nonexistent/b.json");
+    const enriched = tracker.enrichCompanions(baseCompanions, loaded);
+    const sb = enriched.find((c) => c.id === "opencode-sandbox")!;
+    assert.equal(sb.updateAvailable, true);
+    assert.equal(sb.installedVersion, "0.8.0");
+    assert.equal(sb.latestVersion, "0.8.1");
+
+    const res = await tracker.updateTarget("all", loaded);
+    assert.equal(res.ok, true);
+    assert.deepEqual(updatedPackages, [
+      "@bramvanoploo/opencode-sandbox",
+      "@bramvanoploo/opencode-leak-guard",
+    ]);
+    assert.equal(tracker.getSelfStatus(loaded).updateAvailable, false);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

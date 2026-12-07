@@ -5,6 +5,7 @@ import { formatAuditLogEntry } from "./audit-log.js";
 import { PRESETS } from "./config.js";
 import {
   formatRpcError,
+  getOutdatedPlugins,
   LeakGuardRpc,
   type LeakGuardActionResult,
   type LeakGuardLogsPayload,
@@ -117,6 +118,49 @@ export default defineTuiPlugin({
               const res = (await rpc.installCompanion({
                 id: choice as "opencode-sandbox" | "opencode-mcp-sandbox" | "all",
               })) as LeakGuardActionResult;
+              showToast(context.ui.toast, res.ok ? "success" : "error", res.message);
+            } catch (error) {
+              showToast(context.ui.toast, "error", `Failed: ${formatRpcError(error)}`);
+            }
+          },
+        },
+        {
+          id: "leak-guard.update-plugins",
+          title: "Leak Guard: Check & update security plugins",
+          description: "Check npm for updates and update opencode-leak-guard and companion plugins",
+          group: "Leak Guard",
+          palette: true,
+          run: async () => {
+            try {
+              const status = (await rpc.checkUpdates({})) as LeakGuardStatusPayload;
+              const candidates = getOutdatedPlugins(status);
+              if (candidates.length === 0) {
+                showToast(context.ui.toast, "info", "All installed security plugins are up to date.");
+                return;
+              }
+              const options = [
+                ...(candidates.length > 1
+                  ? [
+                      {
+                        title: `Update all (${candidates.length} outdated)`,
+                        value: "all",
+                        description: candidates.map((c) => `${c.title} -> v${c.latestVersion}`).join(", "),
+                      },
+                    ]
+                  : []),
+                ...candidates.map((c) => ({
+                  title: `Update ${c.title} (${c.installedVersion ?? "?"} -> v${c.latestVersion})`,
+                  value: c.id,
+                  description: c.packageName,
+                })),
+              ];
+              const choice = await context.ui.dialog.select<string>({
+                title: "Update Security Plugins",
+                placeholder: "Choose a plugin to update",
+                options,
+              });
+              if (!choice) return;
+              const res = (await rpc.updatePlugin({ id: choice })) as LeakGuardActionResult;
               showToast(context.ui.toast, res.ok ? "success" : "error", res.message);
             } catch (error) {
               showToast(context.ui.toast, "error", `Failed: ${formatRpcError(error)}`);

@@ -231,13 +231,19 @@ export async function validateUrlTargetWithDns(
   return check;
 }
 
-export async function guardedFetch(
+export interface GuardedFetchResult {
+  response: Response;
+  finalUrl: string;
+}
+
+export async function guardedFetchDetailed(
   rawUrl: string,
   init: RequestInit | undefined,
   policy: WebFetchPolicy,
   fetchImpl: typeof fetch = fetch,
+  onHop?: (url: URL) => void,
   lookupImpl?: DnsLookupFn,
-): Promise<Response> {
+): Promise<GuardedFetchResult> {
   let currentUrl = rawUrl;
   let hops = 0;
   const effectiveLookup = lookupImpl ?? (fetchImpl === fetch ? defaultDnsLookup : undefined);
@@ -249,6 +255,7 @@ export async function guardedFetch(
     if (!check.ok || !check.url) {
       throw new Error(`Leak Guard: ${check.reason ?? "webfetch URL blocked."}`);
     }
+    onHop?.(check.url);
 
     const response = await fetchImpl(check.url.toString(), {
       ...init,
@@ -256,12 +263,17 @@ export async function guardedFetch(
     });
 
     if (!REDIRECT_STATUSES.has(response.status)) {
-      return response;
+      return { response, finalUrl: check.url.toString() };
     }
 
     const location = response.headers.get("location");
+    try {
+      await response.body?.cancel();
+    } catch {
+      // Ignore stream cancel errors on redirect responses.
+    }
     if (!location) {
-      return response;
+      return { response, finalUrl: check.url.toString() };
     }
 
     hops++;
@@ -273,4 +285,22 @@ export async function guardedFetch(
 
     currentUrl = new URL(location, check.url).toString();
   }
+}
+
+export async function guardedFetch(
+  rawUrl: string,
+  init: RequestInit | undefined,
+  policy: WebFetchPolicy,
+  fetchImpl: typeof fetch = fetch,
+  lookupImpl?: DnsLookupFn,
+): Promise<Response> {
+  const { response } = await guardedFetchDetailed(
+    rawUrl,
+    init,
+    policy,
+    fetchImpl,
+    undefined,
+    lookupImpl,
+  );
+  return response;
 }

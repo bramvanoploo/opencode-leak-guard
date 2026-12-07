@@ -12,6 +12,8 @@ Some OpenCode features are evaluated before plugins load or control background b
 | `automations` | `false` | Disables scheduled background automations. |
 | `policies` | Deny rules | Enforces `websearch.use`, `integration.connect`, `integration.use`, `experimental.tool.auto`, and `experimental.permission.save` as `deny`. |
 
+In addition, the audit surfaces informational/medium findings when `opencode.json` configures remote `mcp.servers`, external `references`, active `lsp` servers, custom `formatter` commands, `enterprise.url`, or third-party `plugins` outside the companion triad (`opencode-sandbox`, `opencode-mcp-sandbox`, `opencode-leak-guard`).
+
 ## Hardened `opencode.json` Example
 
 Clicking **Apply Hardened Config** in **Settings → Leak Guard** (or running `/leak-lockdown` or **Leak Guard: Harden opencode.json** in TUI) writes these keys atomically while preserving your existing `model`, `providers`, `plugins`, and other settings:

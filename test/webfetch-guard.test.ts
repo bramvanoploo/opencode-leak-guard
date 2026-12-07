@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   guardedFetch,
+  guardedFetchDetailed,
   isPrivateOrLoopbackHost,
   matchesDomainPattern,
   validateUrlTarget,
@@ -212,4 +213,32 @@ test("validateUrlTargetWithDns fails closed on empty answers and lookup errors",
   );
   assert.equal(nonError.ok, false);
   assert.match(nonError.reason ?? "", /DNS lookup failed .* plain failure/);
+});
+
+test("guardedFetchDetailed returns finalUrl after redirect and invokes onHop for every hop", async () => {
+  const hops: string[] = [];
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url === "https://docs.example.com/start") {
+      return new Response(null, {
+        status: 302,
+        headers: { location: "/final" },
+      });
+    }
+    return new Response("ok", { status: 200 });
+  };
+
+  const result = await guardedFetchDetailed(
+    "https://docs.example.com/start",
+    { method: "GET" },
+    BASE_POLICY,
+    mockFetch,
+    (u) => hops.push(u.toString()),
+  );
+
+  assert.equal(result.finalUrl, "https://docs.example.com/final");
+  assert.deepEqual(hops, [
+    "https://docs.example.com/start",
+    "https://docs.example.com/final",
+  ]);
 });

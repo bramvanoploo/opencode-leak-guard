@@ -77,7 +77,7 @@ function stripPackageVersion(spec: string): string {
 
 export function matchesCompanionSpec(
   spec: string,
-  def: CompanionPluginDef,
+  def: Pick<TriadPluginDef, "id" | "packageName">,
 ): boolean {
   const trimmed = spec.trim();
   if (!trimmed) return false;
@@ -224,3 +224,29 @@ export async function installCompanionPlugins(
     message: `Installed ${installedNames.join(" and ")}. Restart OpenCode to activate.`,
   };
 }
+
+export type TriadPluginId = "opencode-sandbox" | "opencode-mcp-sandbox" | "opencode-leak-guard";
+
+export interface TriadPluginDef {
+  id: TriadPluginId;
+  packageName: string;
+  title: string;
+}
+
+export const TRIAD_PLUGINS: readonly TriadPluginDef[] = [
+  {
+    id: "opencode-sandbox",
+    packageName: "@bramvanoploo/opencode-sandbox",
+    title: "opencode-sandbox",
+  },
+  {
+    id: "opencode-mcp-sandbox",
+    packageName: "@bramvanoploo/opencode-mcp-sandbox",
+    title: "opencode-mcp-sandbox",
+  },
+  {
+    id: "opencode-leak-guard",
+    packageName: "@bramvanoploo/opencode-leak-guard",
+    title: "opencode-leak-guard",
+  },
+];

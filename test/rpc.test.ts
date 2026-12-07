@@ -38,11 +38,13 @@ test("LeakGuardRpc exposes expected id and methods", () => {
   assert.deepEqual(methods.sort(), [
     "applyHardening",
     "applyPreset",
+    "checkUpdates",
     "clearLogs",
     "installCompanion",
     "logs",
     "setEnabled",
     "status",
     "updateConfig",
+    "updatePlugin",
   ]);
 });

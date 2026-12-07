@@ -1,7 +1,12 @@
 import { Rpc } from "@opencode/plugin/rpc";
 
 import type { AuditLogEntry, AuditLogFilter } from "./audit-log.js";
-import type { CompanionPluginStatus } from "./companions.js";
+import type {
+  CompanionPluginId,
+  CompanionPluginStatus,
+  TriadPluginId,
+} from "./companions.js";
+import type { PluginUpdateInfo } from "./plugin-updates.js";
 import type { LeakGuardConfig, PresetId } from "./config.js";
 import type { OpenCodeAuditReport } from "./opencode-audit.js";
 
@@ -14,7 +19,14 @@ export interface LeakGuardStatusPayload {
   warnings: string[];
   config: LeakGuardConfig;
   audit: OpenCodeAuditReport;
-  companions: CompanionPluginStatus[];
+  companions: Array<
+    CompanionPluginStatus & {
+      installedVersion?: string;
+      latestVersion?: string;
+      updateAvailable?: boolean;
+    }
+  >;
+  selfUpdate?: PluginUpdateInfo;
 }
 
 export interface LeakGuardLogsPayload {
@@ -93,6 +105,9 @@ const COMPANION_STATUS_SCHEMA = {
     active: { type: "boolean" },
     pendingRestart: { type: "boolean" },
     failedError: { type: "string" },
+    installedVersion: { type: "string" },
+    latestVersion: { type: "string" },
+    updateAvailable: { type: "boolean" },
   },
   required: [
     "id",
@@ -109,6 +124,21 @@ const COMPANION_STATUS_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+const PLUGIN_UPDATE_INFO_SCHEMA = {
+  type: "object",
+  properties: {
+    id: { type: "string", enum: ["opencode-sandbox", "opencode-mcp-sandbox", "opencode-leak-guard"] },
+    packageName: { type: "string" },
+    title: { type: "string" },
+    installedVersion: { type: "string" },
+    latestVersion: { type: "string" },
+    updateAvailable: { type: "boolean" },
+    checkedAt: { type: "number" },
+  },
+  required: ["id", "packageName", "title", "updateAvailable"],
+  additionalProperties: false,
+} as const;
+
 const STATUS_PAYLOAD_SCHEMA = {
   type: "object",
   properties: {
@@ -121,6 +151,7 @@ const STATUS_PAYLOAD_SCHEMA = {
     config: CONFIG_SCHEMA,
     audit: AUDIT_REPORT_SCHEMA,
     companions: { type: "array", items: COMPANION_STATUS_SCHEMA },
+    selfUpdate: PLUGIN_UPDATE_INFO_SCHEMA,
   },
   required: [
     "enabled",
@@ -196,6 +227,24 @@ export const LeakGuardRpc = Rpc.define({
       },
       output: ACTION_RESULT_SCHEMA,
     },
+    checkUpdates: {
+      input: { type: "object", additionalProperties: false },
+      output: STATUS_PAYLOAD_SCHEMA,
+    },
+    updatePlugin: {
+      input: {
+        type: "object",
+        properties: {
+          id: {
+            type: "string",
+            enum: ["opencode-sandbox", "opencode-mcp-sandbox", "opencode-leak-guard", "all"],
+          },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      output: ACTION_RESULT_SCHEMA,
+    },
     logs: {
       input: {
         type: "object",
@@ -262,4 +311,29 @@ export function parseListInput(raw: string): string[] {
     .filter(Boolean);
 }
 
-export type { AuditLogEntry, AuditLogFilter, LeakGuardConfig, OpenCodeAuditReport, PresetId };
+export interface OutdatedPluginSummary {
+  id: TriadPluginId;
+  packageName: string;
+  title: string;
+  installedVersion?: string;
+  latestVersion?: string;
+}
+
+export function getOutdatedPlugins(status: LeakGuardStatusPayload): OutdatedPluginSummary[] {
+  return [
+    ...(status.selfUpdate?.updateAvailable ? [status.selfUpdate] : []),
+    ...(status.companions ?? []).filter((c) => c.updateAvailable),
+  ];
+}
+
+export type {
+  AuditLogEntry,
+  AuditLogFilter,
+  CompanionPluginId,
+  CompanionPluginStatus,
+  LeakGuardConfig,
+  OpenCodeAuditReport,
+  PluginUpdateInfo,
+  PresetId,
+  TriadPluginId,
+};

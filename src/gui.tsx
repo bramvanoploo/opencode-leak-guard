@@ -7,6 +7,7 @@ import {
   TitlebarItem,
   type ComposerPillRow,
   type ComposerPillTone,
+  type Context as GuiPluginContext,
   type IconName,
 } from "@opencode/plugin/gui";
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
@@ -16,6 +17,7 @@ import { cloneConfig, createDefaultConfig, PRESETS, type LeakGuardConfig, type P
 import {
   formatListInput,
   formatRpcError,
+  getOutdatedPlugins,
   LeakGuardRpc,
   parseListInput,
   type LeakGuardActionResult,
@@ -198,6 +200,149 @@ button[title^="Leak Guard off"] {
 }
 `;
 
+function isValidLlmEndpointUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol !== "http:" &&
+      parsed.protocol !== "https:" &&
+      parsed.protocol !== "ws:" &&
+      parsed.protocol !== "wss:"
+    ) {
+      return false;
+    }
+    return parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function PolicyListEditorView(props: {
+  ui: GuiPluginContext["ui"];
+  monoFont: string;
+  title: string;
+  description: string;
+  placeholder: string;
+  emptyText: string;
+  busy: () => boolean;
+  items: () => string[];
+  onSave: (next: string[]) => boolean | Promise<boolean>;
+}) {
+  const [draft, setDraft] = createSignal("");
+  const addItem = async () => {
+    if (props.busy()) return;
+    const val = draft().trim();
+    if (!val) return;
+    const current = props.items();
+    if (current.includes(val)) {
+      setDraft("");
+      return;
+    }
+    const saved = await props.onSave([...current, val]);
+    if (saved !== false) {
+      setDraft("");
+    }
+  };
+  return (
+    <props.ui.SettingsRow title={props.title} description={props.description}>
+      <div
+        style={{
+          display: "flex",
+          "flex-direction": "column",
+          gap: "6px",
+          width: "320px",
+          "max-width": "100%",
+          "box-sizing": "border-box",
+        }}
+      >
+        <div
+          style={{
+            "max-height": "116px",
+            "overflow-y": "auto",
+            display: "flex",
+            "flex-direction": "column",
+            gap: "2px",
+            padding: "6px 8px",
+            background: "var(--surface-base)",
+            border: "1px solid var(--border-weak-base)",
+            "border-radius": "6px",
+            "box-sizing": "border-box",
+          }}
+        >
+          {props.items().length === 0 ? (
+            <div style={{ opacity: "0.6", "font-size": "12px", padding: "2px 0" }}>
+              {props.emptyText}
+            </div>
+          ) : (
+            <For each={props.items()}>
+              {(item) => (
+                <div
+                  style={{
+                    display: "flex",
+                    "align-items": "center",
+                    "justify-content": "space-between",
+                    gap: "8px",
+                    "min-height": "24px",
+                  }}
+                >
+                  <span
+                    style={{
+                      "font-family": props.monoFont,
+                      "font-size": "12px",
+                      "word-break": "break-all",
+                      flex: "1",
+                      "min-width": "0",
+                    }}
+                  >
+                    {item}
+                  </span>
+                  <props.ui.Button
+                    variant="ghost"
+                    size="small"
+                    disabled={props.busy()}
+                    onClick={() =>
+                      void props.onSave(props.items().filter((entry) => entry !== item))
+                    }
+                  >
+                    ×
+                  </props.ui.Button>
+                </div>
+              )}
+            </For>
+          )}
+        </div>
+        <div
+          style={{
+            display: "flex",
+            "align-items": "center",
+            gap: "6px",
+            width: "100%",
+            "box-sizing": "border-box",
+          }}
+        >
+          <div style={{ flex: "1", "min-width": "0" }}>
+            <props.ui.TextInput
+              label={`Add ${props.title}`}
+              placeholder={props.placeholder}
+              value={draft()}
+              disabled={props.busy()}
+              onInput={setDraft}
+              onSubmit={() => void addItem()}
+            />
+          </div>
+          <props.ui.Button
+            variant="neutral"
+            disabled={props.busy()}
+            onClick={() => void addItem()}
+          >
+            Add
+          </props.ui.Button>
+        </div>
+      </div>
+    </props.ui.SettingsRow>
+  );
+}
+
 export default Plugin.define({
   setup(ctx) {
     const [status, setStatus] = createSignal<LeakGuardStatusPayload>(DEFAULT_STATUS);
@@ -238,7 +383,7 @@ export default Plugin.define({
       }
     };
 
-    const runAction = async (label: string, fn: () => Promise<unknown>) => {
+    const runAction = async (label: string, fn: () => Promise<unknown>): Promise<boolean> => {
       setBusy(true);
       try {
         const res = (await fn()) as LeakGuardActionResult;
@@ -250,6 +395,7 @@ export default Plugin.define({
           duration: 3000,
         });
         await refreshLogs();
+        return Boolean(res?.ok ?? true);
       } catch (error) {
         ctx.toast.show({
           title: label,
@@ -257,15 +403,16 @@ export default Plugin.define({
           variant: "error",
           duration: 5000,
         });
+        return false;
       } finally {
         setBusy(false);
       }
     };
 
-    const updateField = (mutate: (draft: LeakGuardConfig) => void, label: string) => {
+    const updateField = (mutate: (draft: LeakGuardConfig) => void, label: string): Promise<boolean> => {
       const draft = cloneConfig(status().config);
       mutate(draft);
-      void runAction(label, () => rpc().updateConfig({ config: draft }, rpcOptions()));
+      return runAction(label, () => rpc().updateConfig({ config: draft }, rpcOptions()));
     };
 
     const toggleEnabled = () => {
@@ -292,12 +439,25 @@ export default Plugin.define({
       id: ctx.id,
       title: "Leak Guard",
       icon: "shield",
+      entries: [
+        {
+          id: "show-bubble",
+          title: "Show prompt bubble",
+          description: "Show the Leak Guard bubble above the prompt input",
+        },
+        {
+          id: "show-header-button",
+          title: "Show header toggle button",
+          description: "Show the Leak Guard toggle button in the window header",
+        },
+      ],
       render: () => {
         const s = () => status();
         const cfg = () => status().config;
         const audit = () => status().audit;
         const companions = () => status().companions ?? [];
         const missingCompanions = () => companions().filter((c) => !c.installed);
+        const outdatedPlugins = () => getOutdatedPlugins(status());
         const filteredFindings = () => {
           const sev = auditSeverityFilter();
           const q = auditSearch().trim().toLowerCase();
@@ -355,6 +515,50 @@ export default Plugin.define({
               </div>
             </div>
 
+            {/* Interface */}
+            <ctx.ui.SettingsSection title="Interface">
+              <ctx.ui.SettingsRow
+                id="show-bubble"
+                title="Show prompt bubble"
+                description="Show the Leak Guard bubble above the prompt input with protection status and quick actions."
+              >
+                <ctx.ui.Switch
+                  label="Show prompt bubble"
+                  hideLabel
+                  checked={cfg().showBubble}
+                  disabled={busy()}
+                  onChange={(checked) =>
+                    updateField(
+                      (d) => {
+                        d.showBubble = checked;
+                      },
+                      checked ? "Show prompt bubble" : "Hide prompt bubble",
+                    )
+                  }
+                />
+              </ctx.ui.SettingsRow>
+              <ctx.ui.SettingsRow
+                id="show-header-button"
+                title="Show header toggle button"
+                description="Show the Leak Guard toggle button in the window header to enable or pause Leak Guard."
+              >
+                <ctx.ui.Switch
+                  label="Show header toggle button"
+                  hideLabel
+                  checked={cfg().showHeaderButton}
+                  disabled={busy()}
+                  onChange={(checked) =>
+                    updateField(
+                      (d) => {
+                        d.showHeaderButton = checked;
+                      },
+                      checked ? "Show header toggle button" : "Hide header toggle button",
+                    )
+                  }
+                />
+              </ctx.ui.SettingsRow>
+            </ctx.ui.SettingsSection>
+
             {/* Companion Sandboxes */}
             <Show when={companions().length > 0}>
               <div
@@ -388,20 +592,71 @@ export default Plugin.define({
                       </Show>
                     </div>
                   </div>
-                  <Show when={missingCompanions().length > 1}>
+                  <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
                     <ctx.ui.Button
-                      variant="contrast"
+                      variant="neutral"
                       size="small"
                       disabled={busy()}
                       onClick={() =>
-                        void runAction("Install companion sandboxes", () =>
-                          rpc().installCompanion({ id: "all" }, rpcOptions()),
-                        )
+                        void runAction("Check for plugin updates", async () => {
+                          const next = (await rpc().checkUpdates({}, rpcOptions())) as LeakGuardStatusPayload;
+                          const count = getOutdatedPlugins(next).length;
+                          return {
+                            ok: true,
+                            message:
+                              count > 0
+                                ? `${count} plugin update(s) available.`
+                                : "All installed security plugins are up to date.",
+                            status: next,
+                          };
+                        })
                       }
                     >
-                      Install Both
+                      Check Updates
                     </ctx.ui.Button>
-                  </Show>
+                    <Show when={status().selfUpdate?.updateAvailable}>
+                      <ctx.ui.Button
+                        variant="contrast"
+                        size="small"
+                        disabled={busy()}
+                        onClick={() =>
+                          void runAction("Update opencode-leak-guard", () =>
+                            rpc().updatePlugin({ id: "opencode-leak-guard" }, rpcOptions()),
+                          )
+                        }
+                      >
+                        Update Leak Guard (v{status().selfUpdate?.latestVersion})
+                      </ctx.ui.Button>
+                    </Show>
+                    <Show when={outdatedPlugins().length > 1}>
+                      <ctx.ui.Button
+                        variant="contrast"
+                        size="small"
+                        disabled={busy()}
+                        onClick={() =>
+                          void runAction("Update all security plugins", () =>
+                            rpc().updatePlugin({ id: "all" }, rpcOptions()),
+                          )
+                        }
+                      >
+                        Update All
+                      </ctx.ui.Button>
+                    </Show>
+                    <Show when={missingCompanions().length > 1}>
+                      <ctx.ui.Button
+                        variant="contrast"
+                        size="small"
+                        disabled={busy()}
+                        onClick={() =>
+                          void runAction("Install companion sandboxes", () =>
+                            rpc().installCompanion({ id: "all" }, rpcOptions()),
+                          )
+                        }
+                      >
+                        Install Both
+                      </ctx.ui.Button>
+                    </Show>
+                  </div>
                 </div>
 
                 <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
@@ -458,6 +713,20 @@ export default Plugin.define({
                           </div>
 
                           <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                            <Show when={comp.updateAvailable && comp.latestVersion}>
+                              <ctx.ui.Button
+                                variant="contrast"
+                                size="small"
+                                disabled={busy()}
+                                onClick={() =>
+                                  void runAction(`Update ${comp.title}`, () =>
+                                    rpc().updatePlugin({ id: comp.id }, rpcOptions()),
+                                  )
+                                }
+                              >
+                                Update to v{comp.latestVersion}
+                              </ctx.ui.Button>
+                            </Show>
                             <ctx.ui.Button
                               variant="neutral"
                               size="small"
@@ -597,6 +866,37 @@ export default Plugin.define({
                   onChange={(v) => updateField((d) => { d.llmGuard.localOnly = v === "on"; }, "Toggle localOnly")}
                 />
               </div>
+
+              <Show when={cfg().llmGuard.localOnly}>
+                <PolicyListEditorView
+                  ui={ctx.ui}
+                  monoFont={ctx.appearance.font("mono")}
+                  busy={busy}
+                  title="Allowed LLM Endpoints"
+                  description="Specific URLs (with optional port) permitted even when Local-Only LLM Endpoints is enabled."
+                  placeholder="e.g. https://nas.local:8080 or https://10.0.0.200"
+                  emptyText="No allowed LLM endpoints configured"
+                  items={() => cfg().llmGuard.allowedBaseUrls}
+                  onSave={(entries) => {
+                    const invalid = entries.find((entry) => !isValidLlmEndpointUrl(entry));
+                    if (invalid) {
+                      ctx.toast.show({
+                        title: "Leak Guard",
+                        description: `Invalid endpoint URL "${invalid}" (must include http://, https://, ws://, or wss://)`,
+                        variant: "error",
+                        duration: 4000,
+                      });
+                      return false;
+                    }
+                    return updateField(
+                      (d) => {
+                        d.llmGuard.allowedBaseUrls = entries;
+                      },
+                      "Update allowed LLM endpoints",
+                    );
+                  }}
+                />
+              </Show>
 
               <label style={{ display: "flex", "flex-direction": "column", gap: "4px", "font-size": "12px" }}>
                 <span>WebFetch Denied Domains (comma-separated)</span>
