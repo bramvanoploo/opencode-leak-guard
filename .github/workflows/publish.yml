@@ -1,0 +1,51 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # prepublishOnly runs `npm run all` (typecheck + build + tests) first;
+      # if any of it fails, nothing is published.
+      - name: Publish package to npm
+        run: npm publish --provenance --access public
+
+      # npm can silently wedge a publish (npm/cli#9889): the version is
+      # accepted but never goes live, and the version number is burned.
+      # Poll the registry so a wedged publish fails loudly instead of
+      # reporting a false green. If this step fails: bump the version and
+      # re-release — the stuck version cannot be reused.
+      - name: Verify package is live on npm
+        run: |
+          pkg="$(node -p "require('./package.json').name")"
+          version="$(node -p "require('./package.json').version")"
+          for i in $(seq 1 40); do
+            if npm view "$pkg@$version" version >/dev/null 2>&1; then
+              echo "$pkg@$version is live"
+              exit 0
+            fi
+            echo "Waiting for $pkg@$version to appear on the registry ($i/40)..."
+            sleep 15
+          done
+          echo "::error::$pkg@$version did not go live within 10 minutes (wedged publish, see npm/cli#9889). Bump the version and re-release; the stuck version cannot be reused."
+          exit 1

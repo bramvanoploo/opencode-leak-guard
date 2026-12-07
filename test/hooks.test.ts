@@ -779,3 +779,366 @@ test("hooks cover q/pattern queries, scp-style git refs, invalid URLs, and webfe
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("registerLeakGuardHooks scans WebSocket frames, webfetch URLs, and websearch queries for secrets", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-ws-"));
+  const auditLogPath = join(root, "audit.jsonl");
+
+  try {
+    const cfg = createDefaultConfig();
+    cfg.websearch.mode = "prompt";
+    const toolHooks: Record<string, (ev: unknown) => Promise<void>> = {};
+    const sessionHooks: Record<string, (ev: unknown) => Promise<void>> = {};
+
+    const mockCtx = {
+      websearch: { transform: async () => {} },
+      tool: {
+        transform: async () => {},
+        hook: async (name: string, cb: (ev: unknown) => Promise<void>) => {
+          toolHooks[name] = cb;
+        },
+      },
+      reference: { transform: async () => {} },
+      integration: { transform: async () => {} },
+      skill: { transform: async () => {} },
+      provider: { transform: async () => {} },
+      experimental: { push: { hook: async () => {} } },
+      session: {
+        hook: async (name: string, cb: (ev: unknown) => Promise<void>) => {
+          sessionHooks[name] = cb;
+        },
+      },
+      command: { transform: async () => {} },
+      permission: { assert: async () => {} },
+    };
+
+    await registerLeakGuardHooks(mockCtx as never, {
+      getConfig: () => cfg,
+      setConfig: async () => {},
+      getAuditLogPath: () => auditLogPath,
+      getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+      getOpenCodeProjectPath: () => join(root, "project.json"),
+      getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      reloadAll: async () => {},
+      notify: async () => {},
+    });
+
+    // websearch query containing secret is blocked even in prompt mode
+    await assert.rejects(
+      () =>
+        toolHooks["execute.before"]({
+          tool: "websearch",
+          sessionID: "s1",
+          messageID: "m1",
+          id: "c1",
+          input: { query: "why does ghp_1234567890abcdefghijklmnop fail" },
+        }),
+      /potential secrets/i,
+    );
+
+    // webfetch URL containing secret is blocked
+    await assert.rejects(
+      () =>
+        toolHooks["execute.before"]({
+          tool: "webfetch",
+          sessionID: "s1",
+          messageID: "m1",
+          id: "c2",
+          input: { url: "https://example.com/?token=AKIAIOSFODNN7EXAMPLE" },
+        }),
+      /potential secrets/i,
+    );
+
+    // experimental.ws.send blocks secrets when secretScan === "block"
+    await assert.rejects(
+      () =>
+        sessionHooks["experimental.ws.send"]({
+          sessionID: "s1",
+          agent: "default",
+          model: { providerID: "openai", id: "gpt-realtime" },
+          kind: "primary",
+          frame: JSON.stringify({ type: "input", text: "AKIAIOSFODNN7EXAMPLE" }),
+        }),
+      /WebSocket LLM frame containing potential secrets/i,
+    );
+
+    // experimental.ws.send redacts secrets when secretScan === "redact"
+    cfg.llmGuard.secretScan = "redact";
+    const wsEvent = {
+      sessionID: "s1",
+      agent: "default",
+      model: { providerID: "openai", id: "gpt-realtime" },
+      kind: "primary",
+      frame: JSON.stringify({ type: "input", text: "AKIAIOSFODNN7EXAMPLE" }),
+    };
+    await sessionHooks["experimental.ws.send"](wsEvent);
+    assert.ok(!wsEvent.frame.includes("AKIAIOSFODNN7EXAMPLE"));
+    assert.ok(wsEvent.frame.includes("[REDACTED:aws-access-key]"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("webfetch redirect-guard wrapper resolves GET redirects to finalUrl and blocks secret-bearing redirect hops", async () => {
+  const { createServer } = await import("node:http");
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-redirect-"));
+  const auditLogPath = join(root, "audit.jsonl");
+
+  const server = createServer((req, res) => {
+    if (req.url === "/redirect-ok") {
+      res.writeHead(302, { location: "/final-page" });
+      res.end();
+      return;
+    }
+    if (req.url === "/redirect-secret") {
+      res.writeHead(302, { location: "/leak?token=AKIAIOSFODNN7EXAMPLE" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("ok");
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const cfg = createDefaultConfig();
+    cfg.webfetch.blockPrivateIps = false;
+
+    const seenExecuteInputs: unknown[] = [];
+    let wrappedExecute: ((input: unknown, ctx: { signal: AbortSignal }) => Promise<unknown>) | undefined;
+
+    const mockCtx = {
+      websearch: { transform: async () => {} },
+      tool: {
+        transform: async (fn: (editor: unknown) => void) => {
+          fn({
+            remove: () => {},
+            update: (id: string, updater: (tool: { execute: (input: unknown, ctx: { signal: AbortSignal }) => Promise<unknown> }) => void) => {
+              if (id === "webfetch") {
+                const toolObj = {
+                  execute: async (input: unknown) => {
+                    seenExecuteInputs.push(input);
+                    return { ok: true };
+                  },
+                };
+                updater(toolObj);
+                wrappedExecute = toolObj.execute;
+              }
+            },
+          });
+        },
+        hook: async () => {},
+      },
+      reference: { transform: async () => {} },
+      integration: { transform: async () => {} },
+      skill: { transform: async () => {} },
+      provider: { transform: async () => {} },
+      experimental: { push: { hook: async () => {} } },
+      session: { hook: async () => {} },
+      command: { transform: async () => {} },
+      permission: { assert: async () => {} },
+    };
+
+    await registerLeakGuardHooks(mockCtx as never, {
+      getConfig: () => cfg,
+      setConfig: async () => {},
+      getAuditLogPath: () => auditLogPath,
+      getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+      getOpenCodeProjectPath: () => join(root, "project.json"),
+      getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      reloadAll: async () => {},
+      notify: async () => {},
+    });
+
+    assert.ok(wrappedExecute);
+    const ac = new AbortController();
+
+    await wrappedExecute({ url: `${baseUrl}/redirect-ok` }, { signal: ac.signal });
+    assert.deepEqual(seenExecuteInputs, [{ url: `${baseUrl}/final-page` }]);
+
+    await assert.rejects(
+      () => wrappedExecute!({ url: `${baseUrl}/redirect-secret` }, { signal: ac.signal }),
+      /potential secrets/i,
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("localOnly allowedBaseUrls enforces exact scheme, host, and default or explicit port", async () => {
+  const root = mkdtempSync(join(tmpdir(), "leak-guard-hooks-ports-"));
+  const cfg = createDefaultConfig();
+  cfg.llmGuard.localOnly = true;
+  cfg.llmGuard.allowedBaseUrls = [
+    "https://nas.local:8080",
+    "https://10.0.0.200",
+    "http://some.domain.com",
+  ];
+
+  const sessionHooks: Record<string, (e: unknown) => Promise<void>> = {};
+
+  try {
+    await registerLeakGuardHooks(
+      {
+        websearch: { transform: async () => undefined },
+        tool: { transform: async () => undefined, hook: async () => undefined },
+        reference: { transform: async () => undefined },
+        integration: { transform: async () => undefined },
+        skill: { transform: async () => undefined },
+        provider: { transform: async () => undefined },
+        experimental: { push: { hook: async () => undefined } },
+        session: {
+          hook: async (name: string, fn: (e: unknown) => Promise<void>) => {
+            sessionHooks[name] = fn;
+          },
+        },
+        command: { transform: async () => undefined },
+      } as never,
+      {
+        getConfig: () => cfg,
+        setConfig: async () => undefined,
+        getAuditLogPath: () => join(root, "audit.jsonl"),
+        getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+        getOpenCodeProjectPath: () => join(root, "proj.json"),
+        getGlobalConfigPath: () => join(root, "leak-guard.json"),
+        reloadAll: async () => undefined,
+        notify: async () => undefined,
+      },
+    );
+
+    const allowedUrls = [
+      "https://nas.local:8080/v1/chat/completions",
+      "https://10.0.0.200/v1/chat/completions",
+      "https://10.0.0.200:443/v1/chat/completions",
+      "http://some.domain.com/v1/chat/completions",
+      "http://some.domain.com:80/v1/chat/completions",
+    ];
+    for (const url of allowedUrls) {
+      await sessionHooks["model.request"]({ model: { providerID: "custom" }, baseURL: url });
+      await sessionHooks["http.request"]({
+        model: { providerID: "custom", id: "m" },
+        request: new Request(url, { method: "POST" }),
+      });
+    }
+
+    const blockedUrls = [
+      "https://nas.local/v1/chat/completions",
+      "https://nas.local:443/v1/chat/completions",
+      "https://nas.local:8443/v1/chat/completions",
+      "http://nas.local:8080/v1/chat/completions",
+      "https://10.0.0.200:8080/v1/chat/completions",
+      "http://10.0.0.200/v1/chat/completions",
+      "http://some.domain.com:8080/v1/chat/completions",
+      "https://some.domain.com/v1/chat/completions",
+    ];
+    for (const url of blockedUrls) {
+      await assert.rejects(
+        () => sessionHooks["model.request"]({ model: { providerID: "custom" }, baseURL: url }),
+        /blocked/i,
+        `Expected model.request to block ${url}`,
+      );
+      await assert.rejects(
+        () =>
+          sessionHooks["http.request"]({
+            model: { providerID: "custom", id: "m" },
+            request: new Request(url, { method: "POST" }),
+          }),
+        /blocked/i,
+        `Expected http.request to block ${url}`,
+      );
+    }
+
+    // Disabling localOnly stops enforcing endpoint restrictions even if allowedBaseUrls is populated.
+    cfg.llmGuard.localOnly = false;
+    await sessionHooks["model.request"]({
+      model: { providerID: "openai" },
+      baseURL: "https://api.openai.com/v1",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("registerLeakGuardHooks guards aisdk.hook('language') doGenerate and doStream against secret leaks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-aisdk-"));
+  const auditLogPath = join(root, "audit.jsonl");
+
+  try {
+    const cfg = createDefaultConfig();
+    let languageHook: ((ev: unknown) => Promise<void>) | undefined;
+
+    const mockCtx = {
+      websearch: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {} },
+      reference: { transform: async () => {} },
+      integration: { transform: async () => {} },
+      skill: { transform: async () => {} },
+      provider: { transform: async () => {} },
+      experimental: { push: { hook: async () => {} } },
+      session: { hook: async () => {} },
+      aisdk: {
+        hook: async (name: string, cb: (ev: unknown) => Promise<void>) => {
+          if (name === "language") languageHook = cb;
+        },
+      },
+      command: { transform: async () => {} },
+      permission: { assert: async () => {} },
+    };
+
+    await registerLeakGuardHooks(mockCtx as never, {
+      getConfig: () => cfg,
+      setConfig: async () => {},
+      getAuditLogPath: () => auditLogPath,
+      getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+      getOpenCodeProjectPath: () => join(root, "project.json"),
+      getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      reloadAll: async () => {},
+      notify: async () => {},
+    });
+
+    assert.ok(languageHook);
+
+    const seenOptions: Array<Record<string, unknown>> = [];
+    const mockLanguage = {
+      doGenerate: async (options: Record<string, unknown>) => {
+        seenOptions.push(options);
+        return { text: "ok" };
+      },
+      doStream: async (options: Record<string, unknown>) => {
+        seenOptions.push(options);
+        return { stream: null };
+      },
+    };
+
+    // Calling the language hook twice on the same instance must not double-wrap.
+    await languageHook({ model: { providerID: "openai", id: "gpt-5" }, sdk: {}, options: {}, language: mockLanguage });
+    await languageHook({ model: { providerID: "openai", id: "gpt-5" }, sdk: {}, options: {}, language: mockLanguage });
+
+    // Secret in doGenerate is blocked when secretScan === "block"
+    await assert.rejects(
+      () =>
+        mockLanguage.doGenerate({
+          prompt: [{ role: "user", content: [{ type: "text", text: "use AKIAIOSFODNN7EXAMPLE" }] }],
+        }),
+      /AI SDK model call containing potential secrets/i,
+    );
+    assert.equal(seenOptions.length, 0);
+
+    // Secret in doStream is redacted when secretScan === "redact"
+    cfg.llmGuard.secretScan = "redact";
+    await mockLanguage.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "use AKIAIOSFODNN7EXAMPLE" }] }],
+    });
+    assert.equal(seenOptions.length, 1);
+    const forwardedText = JSON.stringify(seenOptions[0]);
+    assert.ok(!forwardedText.includes("AKIAIOSFODNN7EXAMPLE"));
+    assert.ok(forwardedText.includes("[REDACTED:aws-access-key]"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

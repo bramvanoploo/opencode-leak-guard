@@ -4,12 +4,12 @@ Egress and data-leak prevention plugin for [OpenCode](https://opencode.ai/) Desk
 
 `opencode-leak-guard` closes the remaining data-exfiltration channels that OS-level process sandboxing alone does not cover:
 
-- **`websearch` / `codesearch` blocking or gating**: disables OpenCode's default web search (`ctx.websearch.transform`), removes or prompts on search tools (including nested `batch` calls), so queries containing code or secrets cannot leave to external search providers.
-- **`webfetch` redirect guard**: validates every HTTP `301`/`302`/`303`/`307`/`308` redirect hop and blocks SSRF/private/loopback targets (`localhost`, `127.0.0.1`, `169.254.169.254`, RFC1918, `::1`), closing the initial-URL-only gap.
+- **`websearch` / `codesearch` blocking or gating**: disables OpenCode's default web search (`ctx.websearch.transform`), removes or prompts on search tools (including nested `batch` calls), and scans search queries for secrets so queries containing code or credentials cannot leave to external search providers.
+- **`webfetch` redirect & URL secret guard**: resolves HTTP `301`/`302`/`303`/`307`/`308` redirect chains, scans every hop URL for secrets, and blocks SSRF/private/loopback targets (`localhost`, `127.0.0.1`, `169.254.169.254`, RFC1918, `::1`), closing the initial-URL-only gap.
 - **Remote Git `references`, `integrations`, & `skills` filtering**: strips remote Git references, unapproved integrations, and unapproved skills at boot/reload.
 - **Push notification suppression / scrubbing**: blocks or redacts secrets from outbound `experimental.push` phone notifications.
-- **Outbound LLM payload guard**: scans `session` HTTP requests for secrets (AWS keys, GitHub tokens, OpenAI/Anthropic keys, PEM private keys, JWTs, `.env` secrets, and custom regexes) with `block` or `redact` modes, and optionally enforces `localOnly` / `allowedBaseUrls` / `allowedProviders`.
-- **`opencode.json` Hardening Audit & One-Click Fix**: audits `~/.config/opencode/opencode.json` (and project `opencode.json`) for unsafe defaults (`websearch`, `share`, `update`, `automations`, `policies`) and applies hardened settings from the Desktop UI or TUI.
+- **Outbound LLM payload guard**: scans `session` HTTP requests, outbound WebSocket frames, and AI SDK language model calls for secrets (AWS keys, GitHub tokens, OpenAI/Anthropic keys, PEM private keys, JWTs, `.env` secrets, and custom regexes) with `block` or `redact` modes, and optionally enforces `localOnly` / `allowedBaseUrls` / `allowedProviders`.
+- **`opencode.json` Hardening Audit & One-Click Fix**: audits `~/.config/opencode/opencode.json` (and project `opencode.json`) for unsafe defaults (`websearch`, `share`, `update`, `automations`, `policies`, plus custom `lsp`, `formatter`, `enterprise.url`, remote `mcp.servers`, external `references`, and unvetted `plugins`) and applies hardened settings from the Desktop UI or TUI.
 - **Activity Log**: records blocked, redacted, and allowed events with secret redaction to a bounded, rotating JSONL log (`~/.config/opencode/leak-guard-audit.jsonl`).
 
 ## Companion Plugins
@@ -20,7 +20,7 @@ Egress and data-leak prevention plugin for [OpenCode](https://opencode.ai/) Desk
 - **`@bramvanoploo/opencode-mcp-sandbox`** sandboxes local MCP server processes via `srt` (and handles MCP server controls).
 - **`@bramvanoploo/opencode-leak-guard`** (this plugin) closes `websearch`, `webfetch` redirects, remote `references`, `integrations`, `push` notifications, outbound LLM secret scanning, and `opencode.json` hardening.
 
-In the TUI, run **Leak Guard: Install companion sandbox plugins** from the command palette to install both with one command.
+In the TUI, run **Leak Guard: Install companion sandbox plugins** from the command palette to install both with one command, or **Leak Guard: Check & update security plugins** (or **Check Updates** in **Settings → Leak Guard**) to check npm for updates and update `opencode-leak-guard` and its companions.
 
 ## Installation
 

@@ -61,6 +61,8 @@
 }
 ```
 
+`showBubble` and `showHeaderButton` control the desktop UI: the prompt bubble above the input and the toggle button in the window header. Both can also be flipped under **Settings → Leak Guard → Interface** in OpenCode Desktop.
+
 ## Project Containment Rules
 
 A repository's `.opencode/leak-guard.json` can **tighten** restrictions (for example, adding `deniedDomains`, `disabledTools`, or `customPatterns`), but it can **never weaken** global containment:

@@ -5,9 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  applyPresetToConfig,
   createDefaultConfig,
   loadLeakGuardConfig,
   mergeProjectConfigSafely,
+  normalizeConfig,
   parseJsonc,
   saveLeakGuardConfig,
   writePrivateFileAtomic,
@@ -73,6 +75,31 @@ test("loadLeakGuardConfig loads global and project configs from XDG_CONFIG_HOME"
 
     const loaded = loadLeakGuardConfig(projectDir, { XDG_CONFIG_HOME: xdg });
     assert.deepEqual(loaded.config.webfetch.deniedDomains, ["evil.example", "paste.example"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("showBubble and showHeaderButton round-trip through normalize, presets, and save/load", () => {
+  const normalized = normalizeConfig({ showBubble: false, showHeaderButton: false });
+  assert.equal(normalized.showBubble, false);
+  assert.equal(normalized.showHeaderButton, false);
+
+  // Presets must not clobber the UI visibility settings.
+  const afterPreset = applyPresetToConfig(normalized, "lockdown");
+  assert.ok(afterPreset);
+  assert.equal(afterPreset.showBubble, false);
+  assert.equal(afterPreset.showHeaderButton, false);
+
+  const root = mkdtempSync(join(tmpdir(), "lg-ui-"));
+  try {
+    const xdg = join(root, "xdg");
+    mkdirSync(join(xdg, "opencode"), { recursive: true });
+    const path = join(xdg, "opencode", "leak-guard.json");
+    saveLeakGuardConfig(path, afterPreset);
+    const loaded = loadLeakGuardConfig(join(root, "repo"), { XDG_CONFIG_HOME: xdg });
+    assert.equal(loaded.config.showBubble, false);
+    assert.equal(loaded.config.showHeaderButton, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

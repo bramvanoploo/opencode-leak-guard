@@ -178,3 +178,50 @@ test("auditOpenCodeConfigs reports references info and treats non-record configs
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("auditOpenCodeConfigs flags custom lsp, formatter, enterprise.url, and unvetted plugins", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-extra-"));
+  try {
+    const globalPath = join(root, "opencode.json");
+    const projectPath = join(root, "project-opencode.json");
+
+    writeFileSync(
+      globalPath,
+      JSON.stringify({
+        websearch: false,
+        share: "disabled",
+        update: "disable",
+        automations: false,
+        policies: RECOMMENDED_DENY_POLICIES,
+        lsp: {
+          "custom-lsp": { command: ["my-lsp"] },
+          "disabled-lsp": { disabled: true },
+        },
+        formatter: {
+          prettier: { command: ["prettier"] },
+        },
+        enterprise: { url: "https://enterprise.example.com" },
+        plugins: [
+          "@bramvanoploo/opencode-leak-guard",
+          "/tmp/opencode-sandbox/dist/index.js",
+          "some-third-party-plugin@1.0.0",
+        ],
+      }),
+    );
+
+    const report = auditOpenCodeConfigs(globalPath, projectPath);
+    assert.ok(report.findings.some((f) => f.key === "lsp" && f.current === "custom-lsp"));
+    assert.ok(report.findings.some((f) => f.key === "formatter" && f.current === "prettier"));
+    assert.ok(report.findings.some((f) => f.key === "enterprise.url"));
+    assert.ok(
+      report.findings.some(
+        (f) =>
+          f.key === "plugins" &&
+          f.severity === "medium" &&
+          f.current === "some-third-party-plugin@1.0.0",
+      ),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

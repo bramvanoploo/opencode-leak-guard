@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 
+import { matchesCompanionSpec, TRIAD_PLUGINS } from "./companions.js";
 import { isRecord, parseJsonc, writePrivateFileAtomic } from "./config.js";
 
 export type AuditSeverity = "high" | "medium" | "info";
@@ -65,6 +66,35 @@ function hasDenyPolicy(policies: unknown, action: string, resource = "*"): boole
       (entry.resource === resource || entry.resource === "*") &&
       entry.effect === "deny",
   );
+}
+
+function auditExternalBinaryMap(
+  findings: OpenCodeAuditFinding[],
+  scope: "global" | "project",
+  raw: unknown,
+  opts: {
+    key: "lsp" | "formatter";
+    label: string;
+    recommended: string;
+    skipDisabled?: boolean;
+  },
+): void {
+  if (!isRecord(raw)) return;
+  const names = Object.entries(raw)
+    .filter(([, entry]) => !(opts.skipDisabled && isRecord(entry) && entry.disabled === true))
+    .map(([name]) => name);
+  if (names.length === 0) return;
+  const list = names.join(", ");
+  findings.push({
+    id: `${scope}:${opts.key}`,
+    severity: "info",
+    scope,
+    key: opts.key,
+    current: list,
+    recommended: opts.recommended,
+    message: `Custom ${opts.label} (${list}) are spawned directly by OpenCode outside srt sandboxing.`,
+    autoFixable: false,
+  });
 }
 
 function auditSingleConfig(
@@ -175,6 +205,62 @@ function auditSingleConfig(
       current: `${Object.keys(data.references).length} configured`,
       recommended: "Filtered by Leak Guard references.mode",
       message: "External references configured; Leak Guard will block remote Git references per policy.",
+      autoFixable: false,
+    });
+  }
+
+  auditExternalBinaryMap(findings, scope, data.lsp, {
+    key: "lsp",
+    label: "LSP server(s)",
+    recommended: "Audit LSP binaries (spawned outside srt)",
+    skipDisabled: true,
+  });
+
+  auditExternalBinaryMap(findings, scope, data.formatter, {
+    key: "formatter",
+    label: "formatter(s)",
+    recommended: "Audit formatter commands (spawned outside srt)",
+  });
+
+  if (isRecord(data.enterprise) && typeof data.enterprise.url === "string" && data.enterprise.url.trim()) {
+    findings.push({
+      id: `${scope}:enterprise`,
+      severity: "info",
+      scope,
+      key: "enterprise.url",
+      current: data.enterprise.url.trim(),
+      recommended: "Verify trusted enterprise endpoint",
+      message: `Custom enterprise URL configured (${data.enterprise.url.trim()}).`,
+      autoFixable: false,
+    });
+  }
+
+  const pluginList = [
+    ...(Array.isArray(data.plugins) ? data.plugins : []),
+    ...(Array.isArray(data.plugin) ? data.plugin : []),
+  ];
+  const unvettedPlugins: string[] = [];
+  for (const entry of pluginList) {
+    const spec =
+      typeof entry === "string"
+        ? entry.trim()
+        : isRecord(entry) && typeof entry.package === "string"
+          ? entry.package.trim()
+          : "";
+    if (!spec) continue;
+    if (!TRIAD_PLUGINS.some((def) => matchesCompanionSpec(spec, def))) {
+      unvettedPlugins.push(spec);
+    }
+  }
+  if (unvettedPlugins.length > 0) {
+    findings.push({
+      id: `${scope}:plugins`,
+      severity: "medium",
+      scope,
+      key: "plugins",
+      current: unvettedPlugins.join(", "),
+      recommended: "Restrict via plugin.use policy or remove unvetted plugins",
+      message: `Third-party plugin(s) (${unvettedPlugins.join(", ")}) share OpenCode's JS runtime and can bypass tool/session hooks.`,
       autoFixable: false,
     });
   }

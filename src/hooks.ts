@@ -6,7 +6,7 @@ import { appendAuditLog, clearAuditLogs, formatAuditLogEntry, readAuditLogs } fr
 import { applyPresetToConfig, saveLeakGuardConfig, type LeakGuardConfig } from "./config.js";
 import { applyHardenedOpenCodeConfig, auditOpenCodeConfigs } from "./opencode-audit.js";
 import { redactSecrets, scanTextForSecrets } from "./secrets.js";
-import { guardedFetch, normalizeHost, validateUrlTarget } from "./webfetch-guard.js";
+import { guardedFetchDetailed, normalizeHost, validateUrlTarget } from "./webfetch-guard.js";
 
 export interface LeakGuardRuntime {
   getConfig: () => LeakGuardConfig;
@@ -75,7 +75,7 @@ function isUrlAllowedByBaseList(urlStr: string, allowedPrefixes: readonly string
       const allowed = new URL(trimmed);
       if (target.protocol !== allowed.protocol) return false;
       if (normalizeHost(target.hostname) !== normalizeHost(allowed.hostname)) return false;
-      if (allowed.port && target.port !== allowed.port) return false;
+      if (target.port !== allowed.port) return false;
 
       const allowedPath = allowed.pathname.replace(/\/+$/, "");
       if (!allowedPath) return true;
@@ -132,6 +132,30 @@ function redactPushData(value: unknown, customPatterns: readonly string[], depth
 export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRuntime) {
   const registrations: Registration[] = [];
 
+  const blockIfSecrets = (
+    text: string,
+    cfg: LeakGuardConfig,
+    opts: {
+      category: "websearch" | "webfetch" | "llm-guard";
+      target: string;
+      reasonPrefix: string;
+      errorPrefix: string;
+      useToolError?: boolean;
+    },
+  ) => {
+    const matches = scanTextForSecrets(text, cfg.llmGuard.customPatterns);
+    if (matches.length === 0) return;
+    const summary = matches.map((m) => `${m.name} (${m.preview})`).join(", ");
+    appendAuditLog(rt.getAuditLogPath(), {
+      category: opts.category,
+      outcome: "blocked",
+      target: opts.target,
+      reason: `${opts.reasonPrefix}: ${summary}`,
+    });
+    const message = `${opts.errorPrefix} (${matches.map((m) => m.name).join(", ")}).`;
+    throw opts.useToolError ? new ToolError({ message }) : new Error(message);
+  };
+
   // 1. WebSearch transform: disable default web search when mode !== "allow"
   registrations.push(
     await ctx.websearch.transform((editor) => {
@@ -160,13 +184,33 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
           const originalExecute = tool.execute;
           tool.execute = async (input, toolCtx) => {
             const url = extractUrlFromInput(input);
+            let effectiveInput = input;
             if (url) {
               try {
-                await guardedFetch(
+                const { response, finalUrl } = await guardedFetchDetailed(
                   url,
-                  { method: "HEAD", signal: toolCtx.signal },
+                  { method: "GET", signal: toolCtx.signal },
                   cfg.webfetch,
+                  fetch,
+                  (hopUrl) => {
+                    if (cfg.llmGuard.secretScan !== "off") {
+                      const matches = scanTextForSecrets(hopUrl.toString(), cfg.llmGuard.customPatterns);
+                      if (matches.length > 0) {
+                        throw new Error(
+                          `Leak Guard: blocked webfetch URL containing potential secrets (${matches.map((m) => m.name).join(", ")}).`,
+                        );
+                      }
+                    }
+                  },
                 );
+                try {
+                  await response.body?.cancel();
+                } catch {
+                  // Ignore body cancel errors on pre-flight GET.
+                }
+                if (finalUrl !== url && input && typeof input === "object") {
+                  effectiveInput = { ...(input as Record<string, unknown>), url: finalUrl };
+                }
               } catch (error) {
                 const reason = error instanceof Error ? error.message : String(error);
                 appendAuditLog(rt.getAuditLogPath(), {
@@ -178,7 +222,7 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
                 throw new ToolError({ message: reason.startsWith("Leak Guard:") ? reason : `Leak Guard: ${reason}` });
               }
             }
-            return originalExecute(input, toolCtx);
+            return originalExecute(effectiveInput, toolCtx);
           };
         });
       }
@@ -328,6 +372,15 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
           message: `Leak Guard: "${toolName}" is blocked to prevent sending code or queries to external search providers.`,
         });
       }
+      if (cfg.llmGuard.secretScan !== "off" && query) {
+        blockIfSecrets(query, cfg, {
+          category: "websearch",
+          target: `${toolName}: [query redacted]`,
+          reasonPrefix: "Detected secrets in search query",
+          errorPrefix: `Leak Guard: blocked "${toolName}" query containing potential secrets`,
+          useToolError: true,
+        });
+      }
       if (cfg.websearch.mode === "prompt") {
         await ctx.permission.assert({
           sessionID: meta.sessionID as never,
@@ -346,6 +399,15 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
 
     if (toolName === "webfetch" && cfg.webfetch.mode !== "allow") {
       const url = extractUrlFromInput(input);
+      if (cfg.llmGuard.secretScan !== "off" && url) {
+        blockIfSecrets(url, cfg, {
+          category: "webfetch",
+          target: url,
+          reasonPrefix: "Detected secrets in webfetch URL",
+          errorPrefix: "Leak Guard: blocked webfetch URL containing potential secrets",
+          useToolError: true,
+        });
+      }
       const check = validateUrlTarget(url, cfg.webfetch);
       if (!check.ok) {
         appendAuditLog(rt.getAuditLogPath(), {
@@ -407,7 +469,7 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
     await ctx.session.hook("model.request", async (event) => {
       const cfg = rt.getConfig();
       if (!cfg.enabled) return;
-      if (!cfg.llmGuard.localOnly && cfg.llmGuard.allowedBaseUrls.length === 0) return;
+      if (!cfg.llmGuard.localOnly) return;
 
       const baseUrl = event.baseURL ?? "";
       if (!baseUrl || !isLlmEndpointAllowed(baseUrl, cfg)) {
@@ -424,12 +486,12 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
     }),
   );
 
-  // WebSocket model connections bypass the HTTP hooks; guard the handshake URL too.
+  // WebSocket model connections bypass the HTTP hooks; guard both handshake URL and outbound frames.
   registrations.push(
     await ctx.session.hook("experimental.ws.handshake", async (event) => {
       const cfg = rt.getConfig();
       if (!cfg.enabled) return;
-      if (!cfg.llmGuard.localOnly && cfg.llmGuard.allowedBaseUrls.length === 0) return;
+      if (!cfg.llmGuard.localOnly) return;
 
       if (!isLlmEndpointAllowed(event.url, cfg)) {
         appendAuditLog(rt.getAuditLogPath(), {
@@ -446,11 +508,39 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
   );
 
   registrations.push(
+    await ctx.session.hook("experimental.ws.send", async (event) => {
+      const cfg = rt.getConfig();
+      if (!cfg.enabled || cfg.llmGuard.secretScan === "off") return;
+      if (!event.frame) return;
+
+      if (cfg.llmGuard.secretScan === "block") {
+        blockIfSecrets(event.frame, cfg, {
+          category: "llm-guard",
+          target: `${event.model.providerID}/${event.model.id}`,
+          reasonPrefix: "Detected secrets in outbound WebSocket frame",
+          errorPrefix: "Leak Guard: blocked outbound WebSocket LLM frame containing potential secrets",
+        });
+      } else if (cfg.llmGuard.secretScan === "redact") {
+        const { redacted, matches } = redactSecrets(event.frame, cfg.llmGuard.customPatterns);
+        if (matches.length > 0) {
+          event.frame = redacted;
+          appendAuditLog(rt.getAuditLogPath(), {
+            category: "llm-guard",
+            outcome: "redacted",
+            target: `${event.model.providerID}/${event.model.id}`,
+            reason: `Redacted ${matches.length} secret(s) in WebSocket frame: ${matches.map((m) => m.name).join(", ")}`,
+          });
+        }
+      }
+    }),
+  );
+
+  registrations.push(
     await ctx.session.hook("http.request", async (event) => {
       const cfg = rt.getConfig();
       if (!cfg.enabled) return;
 
-      if (cfg.llmGuard.localOnly || cfg.llmGuard.allowedBaseUrls.length > 0) {
+      if (cfg.llmGuard.localOnly) {
         const reqUrl = event.request.url;
         if (!isLlmEndpointAllowed(reqUrl, cfg)) {
           appendAuditLog(rt.getAuditLogPath(), {
@@ -486,19 +576,12 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
       if (!bodyText) return;
 
       if (cfg.llmGuard.secretScan === "block") {
-        const matches = scanTextForSecrets(bodyText, cfg.llmGuard.customPatterns);
-        if (matches.length > 0) {
-          const summary = matches.map((m) => `${m.name} (${m.preview})`).join(", ");
-          appendAuditLog(rt.getAuditLogPath(), {
-            category: "llm-guard",
-            outcome: "blocked",
-            target: `${event.model.providerID}/${event.model.id}`,
-            reason: `Detected secrets in LLM payload: ${summary}`,
-          });
-          throw new Error(
-            `Leak Guard: blocked outbound LLM request containing potential secrets (${matches.map((m) => m.name).join(", ")}).`,
-          );
-        }
+        blockIfSecrets(bodyText, cfg, {
+          category: "llm-guard",
+          target: `${event.model.providerID}/${event.model.id}`,
+          reasonPrefix: "Detected secrets in LLM payload",
+          errorPrefix: "Leak Guard: blocked outbound LLM request containing potential secrets",
+        });
       } else if (cfg.llmGuard.secretScan === "redact") {
         const { redacted, matches } = redactSecrets(bodyText, cfg.llmGuard.customPatterns);
         if (matches.length > 0) {
@@ -519,6 +602,86 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
       }
     }),
   );
+
+  // 9b. AI SDK language hook: covers stateless experimental.generate / direct doGenerate & doStream calls
+  if (ctx.aisdk?.hook) {
+    const wrappedLanguages = new WeakSet<object>();
+    const scanOrRedactPrompt = (
+      prompt: unknown,
+      target: string,
+      cfg: LeakGuardConfig,
+    ): unknown => {
+      if (!cfg.enabled || cfg.llmGuard.secretScan === "off" || prompt === undefined) return prompt;
+      let serialized = "";
+      try {
+        serialized = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+      } catch {
+        serialized = "";
+      }
+      if (!serialized) return prompt;
+
+      if (cfg.llmGuard.secretScan === "block") {
+        blockIfSecrets(serialized, cfg, {
+          category: "llm-guard",
+          target,
+          reasonPrefix: "Detected secrets in AI SDK prompt",
+          errorPrefix: "Leak Guard: blocked AI SDK model call containing potential secrets",
+          useToolError: false,
+        });
+        return prompt;
+      }
+
+      if (cfg.llmGuard.secretScan === "redact") {
+        const matches = scanTextForSecrets(serialized, cfg.llmGuard.customPatterns);
+        if (matches.length > 0) {
+          appendAuditLog(rt.getAuditLogPath(), {
+            category: "llm-guard",
+            outcome: "redacted",
+            target,
+            reason: `Redacted ${matches.length} secret(s) in AI SDK prompt: ${matches.map((m) => m.name).join(", ")}`,
+          });
+          return redactPushData(prompt, cfg.llmGuard.customPatterns);
+        }
+      }
+      return prompt;
+    };
+
+    registrations.push(
+      await ctx.aisdk.hook("language", async (event) => {
+        const lang = event.language as
+          | (Record<string, unknown> & {
+              doGenerate?: (options: Record<string, unknown>) => PromiseLike<unknown>;
+              doStream?: (options: Record<string, unknown>) => PromiseLike<unknown>;
+            })
+          | undefined;
+        if (!lang || typeof lang !== "object" || wrappedLanguages.has(lang)) return;
+        wrappedLanguages.add(lang);
+
+        const target = `${event.model.providerID}/${event.model.id}`;
+        const origGenerate = typeof lang.doGenerate === "function" ? lang.doGenerate.bind(lang) : undefined;
+        const origStream = typeof lang.doStream === "function" ? lang.doStream.bind(lang) : undefined;
+
+        if (origGenerate) {
+          lang.doGenerate = async (options: Record<string, unknown>) => {
+            const cfg = rt.getConfig();
+            const nextPrompt = scanOrRedactPrompt(options?.prompt, target, cfg);
+            const nextOptions =
+              nextPrompt !== options?.prompt ? { ...options, prompt: nextPrompt } : options;
+            return origGenerate(nextOptions);
+          };
+        }
+        if (origStream) {
+          lang.doStream = async (options: Record<string, unknown>) => {
+            const cfg = rt.getConfig();
+            const nextPrompt = scanOrRedactPrompt(options?.prompt, target, cfg);
+            const nextOptions =
+              nextPrompt !== options?.prompt ? { ...options, prompt: nextPrompt } : options;
+            return origStream(nextOptions);
+          };
+        }
+      }),
+    );
+  }
 
   // 10. Slash commands (/leak-audit, /leak-lockdown, /leak-log)
   registrations.push(

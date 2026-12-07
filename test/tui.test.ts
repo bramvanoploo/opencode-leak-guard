@@ -107,6 +107,8 @@ test("tui: every command surfaces RPC failures as an error toast", async () => {
   const t = makeTui({
     status: boom,
     installCompanion: boom,
+    checkUpdates: boom,
+    updatePlugin: boom,
     applyHardening: boom,
     applyPreset: boom,
     setEnabled: boom,
@@ -114,11 +116,11 @@ test("tui: every command surfaces RPC failures as an error toast", async () => {
   });
   t.setSelect(async () => "balanced");
   const commands = await t.setup();
-  assert.equal(commands.length, 6);
+  assert.equal(commands.length, 7);
 
   for (const cmd of commands) await cmd.run();
 
-  assert.equal(t.toasts.length, 6);
+  assert.equal(t.toasts.length, 7);
   for (const toast of t.toasts) {
     assert.equal(toast.variant, "error");
     assert.equal(toast.title, "Leak Guard");

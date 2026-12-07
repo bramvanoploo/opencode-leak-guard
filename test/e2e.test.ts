@@ -151,12 +151,26 @@ test("E2E: createLeakGuardPlugin + RPC lifecycle + TUI commands", async () => {
     assert.equal(lockdown.ok, true);
     assert.equal(lockdown.status.config.preset, "lockdown");
 
-    // 4. updateConfig() normalizes & saves
+    // 4. updateConfig() normalizes & saves, including the UI visibility flags
     const updated = (await rpc.updateConfig({
-      config: { ...lockdown.status.config, enabled: true, websearch: { mode: "block", blockedTools: ["websearch"] } },
+      config: {
+        ...lockdown.status.config,
+        enabled: true,
+        showBubble: false,
+        showHeaderButton: false,
+        websearch: { mode: "block", blockedTools: ["websearch"] },
+      },
     })) as LeakGuardActionResult;
     assert.equal(updated.ok, true);
     assert.equal(updated.status.enabled, true);
+    assert.equal(updated.status.config.showBubble, false);
+    assert.equal(updated.status.config.showHeaderButton, false);
+    const savedUi = JSON.parse(readFileSync(mock.globalConfigPath, "utf8")) as {
+      showBubble?: boolean;
+      showHeaderButton?: boolean;
+    };
+    assert.equal(savedUi.showBubble, false);
+    assert.equal(savedUi.showHeaderButton, false);
 
     // 5. applyHardening() hardens opencode.json, second call is a no-op
     const hardened1 = (await rpc.applyHardening({})) as LeakGuardActionResult;
@@ -213,7 +227,7 @@ test("E2E: createLeakGuardPlugin + RPC lifecycle + TUI commands", async () => {
     };
 
     await (tuiPlugin as unknown as { setup: (c: unknown) => Promise<void> }).setup(tuiCtx);
-    assert.equal(commands.length, 6);
+    assert.equal(commands.length, 7);
 
     for (const cmd of commands) {
       await cmd.run();
