@@ -1,0 +1,296 @@
+import { existsSync, readFileSync } from "node:fs";
+
+import { isRecord, parseJsonc, writePrivateFileAtomic } from "./config.js";
+
+export type AuditSeverity = "high" | "medium" | "info";
+
+export interface OpenCodeAuditFinding {
+  id: string;
+  severity: AuditSeverity;
+  scope: "global" | "project";
+  key: string;
+  current: string;
+  recommended: string;
+  message: string;
+  autoFixable: boolean;
+}
+
+export interface OpenCodeAuditReport {
+  globalConfigPath: string;
+  projectConfigPath: string;
+  globalExists: boolean;
+  projectExists: boolean;
+  findings: OpenCodeAuditFinding[];
+  highCount: number;
+  mediumCount: number;
+  infoCount: number;
+}
+
+export interface PolicyEntry {
+  action: string;
+  resource: string;
+  effect: "allow" | "deny";
+}
+
+export const RECOMMENDED_DENY_POLICIES: readonly PolicyEntry[] = [
+  { action: "websearch.use", resource: "*", effect: "deny" },
+  { action: "integration.connect", resource: "*", effect: "deny" },
+  { action: "integration.use", resource: "*", effect: "deny" },
+  { action: "experimental.tool.auto", resource: "*", effect: "deny" },
+  { action: "experimental.permission.save", resource: "*", effect: "deny" },
+];
+
+function readConfigObject(path: string): { exists: boolean; data: Record<string, unknown>; error?: string } {
+  if (!existsSync(path)) {
+    return { exists: false, data: {} };
+  }
+  try {
+    const parsed = parseJsonc(readFileSync(path, "utf8"));
+    return { exists: true, data: isRecord(parsed) ? parsed : {} };
+  } catch (error) {
+    return {
+      exists: true,
+      data: {},
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+function hasDenyPolicy(policies: unknown, action: string, resource = "*"): boolean {
+  if (!Array.isArray(policies)) return false;
+  return policies.some(
+    (entry) =>
+      isRecord(entry) &&
+      entry.action === action &&
+      (entry.resource === resource || entry.resource === "*") &&
+      entry.effect === "deny",
+  );
+}
+
+function auditSingleConfig(
+  data: Record<string, unknown>,
+  scope: "global" | "project",
+  findings: OpenCodeAuditFinding[],
+): void {
+  if (scope === "global" || "websearch" in data) {
+    if (data.websearch !== false) {
+      findings.push({
+        id: `${scope}:websearch`,
+        severity: "high",
+        scope,
+        key: "websearch",
+        current: data.websearch === undefined ? "(unset / enabled)" : JSON.stringify(data.websearch),
+        recommended: "false",
+        message: "Web search is enabled; agent queries can leak code snippets or secrets.",
+        autoFixable: true,
+      });
+    }
+  }
+
+  if (scope === "global" || "share" in data) {
+    if (data.share !== "disabled") {
+      findings.push({
+        id: `${scope}:share`,
+        severity: "high",
+        scope,
+        key: "share",
+        current: data.share === undefined ? "(unset / manual)" : JSON.stringify(data.share),
+        recommended: '"disabled"',
+        message: "Session sharing is not disabled; transcripts can be uploaded to a share server.",
+        autoFixable: true,
+      });
+    }
+  }
+
+  if (scope === "global" || "update" in data) {
+    if (data.update !== "disable") {
+      findings.push({
+        id: `${scope}:update`,
+        severity: "medium",
+        scope,
+        key: "update",
+        current: data.update === undefined ? "(unset / auto)" : JSON.stringify(data.update),
+        recommended: '"disable"',
+        message: "Automatic update checks make background network requests.",
+        autoFixable: true,
+      });
+    }
+  }
+
+  if (scope === "global" || "automations" in data) {
+    if (data.automations !== false) {
+      findings.push({
+        id: `${scope}:automations`,
+        severity: "medium",
+        scope,
+        key: "automations",
+        current: data.automations === undefined ? "(unset / enabled)" : JSON.stringify(data.automations),
+        recommended: "false",
+        message: "Background automations are not explicitly disabled.",
+        autoFixable: true,
+      });
+    }
+  }
+
+  if (scope === "global") {
+    for (const req of RECOMMENDED_DENY_POLICIES) {
+      if (!hasDenyPolicy(data.policies, req.action, req.resource)) {
+        findings.push({
+          id: `global:policy:${req.action}`,
+          severity: req.action === "websearch.use" ? "high" : "medium",
+          scope: "global",
+          key: `policies (${req.action})`,
+          current: "(missing deny rule)",
+          recommended: `deny ${req.action}:${req.resource}`,
+          message: `OpenCode policy does not deny "${req.action}".`,
+          autoFixable: true,
+        });
+      }
+    }
+  }
+
+  if (isRecord(data.mcp) && isRecord(data.mcp.servers)) {
+    for (const [name, server] of Object.entries(data.mcp.servers)) {
+      if (isRecord(server) && server.type === "remote") {
+        findings.push({
+          id: `${scope}:mcp:${name}`,
+          severity: "info",
+          scope,
+          key: `mcp.servers.${name}`,
+          current: "type: remote",
+          recommended: "Guard in opencode-mcp-sandbox",
+          message: `Remote MCP server "${name}" sends tool arguments over the network (handled by opencode-mcp-sandbox).`,
+          autoFixable: false,
+        });
+      }
+    }
+  }
+
+  if (isRecord(data.references) && Object.keys(data.references).length > 0) {
+    findings.push({
+      id: `${scope}:references`,
+      severity: "info",
+      scope,
+      key: "references",
+      current: `${Object.keys(data.references).length} configured`,
+      recommended: "Filtered by Leak Guard references.mode",
+      message: "External references configured; Leak Guard will block remote Git references per policy.",
+      autoFixable: false,
+    });
+  }
+}
+
+export function auditOpenCodeConfigs(
+  globalConfigPath: string,
+  projectConfigPath: string,
+): OpenCodeAuditReport {
+  const globalLoaded = readConfigObject(globalConfigPath);
+  const projectLoaded =
+    projectConfigPath !== globalConfigPath
+      ? readConfigObject(projectConfigPath)
+      : { exists: false, data: {} as Record<string, unknown> };
+
+  const findings: OpenCodeAuditFinding[] = [];
+
+  if (globalLoaded.error) {
+    findings.push({
+      id: "global:parse-error",
+      severity: "high",
+      scope: "global",
+      key: globalConfigPath,
+      current: "parse error",
+      recommended: "valid JSON/JSONC",
+      message: `Could not parse global config: ${globalLoaded.error}`,
+      autoFixable: false,
+    });
+  } else {
+    auditSingleConfig(globalLoaded.data, "global", findings);
+  }
+
+  if (projectLoaded.error) {
+    findings.push({
+      id: "project:parse-error",
+      severity: "medium",
+      scope: "project",
+      key: projectConfigPath,
+      current: "parse error",
+      recommended: "valid JSON/JSONC",
+      message: `Could not parse project config: ${projectLoaded.error}`,
+      autoFixable: false,
+    });
+  } else if (projectLoaded.exists) {
+    auditSingleConfig(projectLoaded.data, "project", findings);
+  }
+
+  return {
+    globalConfigPath,
+    projectConfigPath,
+    globalExists: globalLoaded.exists,
+    projectExists: projectLoaded.exists,
+    findings,
+    highCount: findings.filter((f) => f.severity === "high").length,
+    mediumCount: findings.filter((f) => f.severity === "medium").length,
+    infoCount: findings.filter((f) => f.severity === "info").length,
+  };
+}
+
+export function buildHardenedOpenCodeConfig(current: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...current };
+  next.websearch = false;
+  next.share = "disabled";
+  next.update = "disable";
+  next.automations = false;
+
+  const existingPolicies = Array.isArray(current.policies) ? [...current.policies] : [];
+  const missingPolicies = RECOMMENDED_DENY_POLICIES.filter(
+    (rule) => !hasDenyPolicy(existingPolicies, rule.action, rule.resource),
+  ).map((rule) => ({ ...rule }));
+  next.policies = [...missingPolicies, ...existingPolicies];
+
+  return next;
+}
+
+function hardenSingleOpenCodeFile(configPath: string): boolean {
+  const loaded = readConfigObject(configPath);
+  if (loaded.error) {
+    throw new Error(`Cannot harden ${configPath}: ${loaded.error}`);
+  }
+  const hardened = buildHardenedOpenCodeConfig(loaded.data);
+  const before = JSON.stringify(loaded.data, null, 2);
+  const after = JSON.stringify(hardened, null, 2);
+  if (before === after && loaded.exists) {
+    return false;
+  }
+  // The JSONC→JSON rewrite destroys comments; keep the raw original bytes first.
+  const backupPath = `${configPath}.bak`;
+  if (loaded.exists && !existsSync(backupPath)) {
+    writePrivateFileAtomic(backupPath, readFileSync(configPath, "utf8"));
+  }
+  writePrivateFileAtomic(configPath, `${after}\n`);
+  return true;
+}
+
+export function applyHardenedOpenCodeConfig(
+  globalConfigPath: string,
+  projectConfigPath?: string,
+): {
+  changed: boolean;
+  path: string;
+  projectChanged?: boolean;
+  projectPath?: string;
+} {
+  const changed = hardenSingleOpenCodeFile(globalConfigPath);
+  if (projectConfigPath && projectConfigPath !== globalConfigPath) {
+    const projectLoaded = readConfigObject(projectConfigPath);
+    if (projectLoaded.exists) {
+      const projectChanged = hardenSingleOpenCodeFile(projectConfigPath);
+      return {
+        changed: changed || projectChanged,
+        path: globalConfigPath,
+        projectChanged,
+        projectPath: projectConfigPath,
+      };
+    }
+  }
+  return { changed, path: globalConfigPath };
+}

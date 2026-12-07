@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  applyHardenedOpenCodeConfig,
+  auditOpenCodeConfigs,
+  RECOMMENDED_DENY_POLICIES,
+} from "../src/opencode-audit.js";
+
+test("auditOpenCodeConfigs flags unsafe defaults and applyHardenedOpenCodeConfig fixes them", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-"));
+  try {
+    const globalPath = join(root, "opencode.json");
+    const projectPath = join(root, "project-opencode.json");
+
+    writeFileSync(
+      globalPath,
+      JSON.stringify({
+        model: "anthropic/claude-sonnet",
+        plugins: ["@bramvanoploo/opencode-sandbox"],
+        share: "manual",
+      }),
+    );
+
+    const before = auditOpenCodeConfigs(globalPath, projectPath);
+    assert.ok(before.highCount >= 2);
+    assert.ok(before.findings.some((f) => f.key === "websearch"));
+    assert.ok(before.findings.some((f) => f.key === "share"));
+
+    const applied = applyHardenedOpenCodeConfig(globalPath);
+    assert.equal(applied.changed, true);
+
+    const parsed = JSON.parse(readFileSync(globalPath, "utf8")) as Record<string, unknown>;
+    assert.equal(parsed.model, "anthropic/claude-sonnet");
+    assert.deepEqual(parsed.plugins, ["@bramvanoploo/opencode-sandbox"]);
+    assert.equal(parsed.websearch, false);
+    assert.equal(parsed.share, "disabled");
+    assert.equal(parsed.update, "disable");
+    assert.equal(parsed.automations, false);
+    assert.equal((parsed.policies as unknown[]).length, RECOMMENDED_DENY_POLICIES.length);
+
+    const after = auditOpenCodeConfigs(globalPath, projectPath);
+    assert.equal(after.highCount, 0);
+    assert.equal(after.mediumCount, 0);
+
+    const secondApply = applyHardenedOpenCodeConfig(globalPath);
+    assert.equal(secondApply.changed, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auditOpenCodeConfigs inspects project configs, remote MCPs, and missing files", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-proj-"));
+  try {
+    const globalPath = join(root, "missing-global.json");
+    const projectPath = join(root, "project-opencode.json");
+
+    writeFileSync(
+      projectPath,
+      JSON.stringify({
+        websearch: true,
+        share: "auto",
+        mcp: {
+          servers: {
+            remoteApi: { type: "remote", url: "https://mcp.example.com" },
+          },
+        },
+      }),
+    );
+
+    const report = auditOpenCodeConfigs(globalPath, projectPath);
+    assert.equal(report.globalExists, false);
+    assert.equal(report.projectExists, true);
+    assert.ok(report.findings.some((f) => f.id === "project:websearch"));
+    assert.ok(report.findings.some((f) => f.id === "project:share"));
+    assert.ok(report.findings.some((f) => f.id === "project:mcp:remoteApi" && f.severity === "info"));
+
+    // applyHardenedOpenCodeConfig creates global config when missing and hardens existing project config
+    const created = applyHardenedOpenCodeConfig(globalPath, projectPath);
+    assert.equal(created.changed, true);
+    assert.equal(created.projectChanged, true);
+    const hardenedProject = JSON.parse(readFileSync(projectPath, "utf8")) as Record<string, unknown>;
+    assert.equal(hardenedProject.websearch, false);
+    assert.equal(hardenedProject.share, "disabled");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("applyHardenedOpenCodeConfig preserves the original file as .bak before rewriting", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-bak-"));
+  try {
+    const configPath = join(root, "opencode.json");
+    const original = [
+      "{",
+      "  // keep my comments",
+      '  "model": "anthropic/claude-sonnet",',
+      '  "share": "manual", // trailing comment',
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(configPath, original);
+
+    const applied = applyHardenedOpenCodeConfig(configPath);
+    assert.equal(applied.changed, true);
+
+    const backupPath = `${configPath}.bak`;
+    assert.ok(existsSync(backupPath));
+    assert.equal(readFileSync(backupPath, "utf8"), original);
+
+    // The hardened file lost its comments, but the backup keeps them.
+    assert.ok(!readFileSync(configPath, "utf8").includes("// keep my comments"));
+
+    // A second run is a no-op and must not overwrite the backup.
+    const second = applyHardenedOpenCodeConfig(configPath);
+    assert.equal(second.changed, false);
+    assert.equal(readFileSync(backupPath, "utf8"), original);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auditOpenCodeConfigs reports parse errors and refuses to harden broken configs", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-parse-"));
+  try {
+    const globalPath = join(root, "opencode.json");
+    const projectPath = join(root, "project-opencode.json");
+    writeFileSync(globalPath, "{ not valid json", "utf8");
+    writeFileSync(projectPath, "{ also not valid", "utf8");
+
+    const report = auditOpenCodeConfigs(globalPath, projectPath);
+    const globalErr = report.findings.find((f) => f.id === "global:parse-error")!;
+    assert.ok(globalErr);
+    assert.equal(globalErr.severity, "high");
+    assert.match(globalErr.message, /^Could not parse global config: /);
+    const projectErr = report.findings.find((f) => f.id === "project:parse-error")!;
+    assert.ok(projectErr);
+    assert.equal(projectErr.severity, "medium");
+    assert.match(projectErr.message, /^Could not parse project config: /);
+    // A parse-error scope replaces the normal audit for that file.
+    assert.ok(!report.findings.some((f) => f.id === "global:websearch"));
+
+    // Hardening must fail loudly instead of clobbering an unparseable file.
+    assert.throws(() => applyHardenedOpenCodeConfig(globalPath, projectPath), /Cannot harden/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auditOpenCodeConfigs reports references info and treats non-record configs as empty", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-refs-"));
+  try {
+    const globalPath = join(root, "opencode.json");
+    const projectPath = join(root, "project-opencode.json");
+    writeFileSync(
+      globalPath,
+      JSON.stringify({ references: { docs: [{ type: "git", url: "https://github.com/x/y.git" }] } }),
+      "utf8",
+    );
+    writeFileSync(projectPath, "[]", "utf8"); // valid JSON but not a record
+
+    const report = auditOpenCodeConfigs(globalPath, projectPath);
+    const refsFinding = report.findings.find((f) => f.id === "global:references")!;
+    assert.ok(refsFinding);
+    assert.equal(refsFinding.severity, "info");
+    assert.equal(refsFinding.current, "1 configured");
+    assert.match(refsFinding.message, /block remote Git references/);
+
+    // The project file exists but parses to a non-record: audited as {},
+    // and project-scope findings only fire for keys present in the data.
+    assert.equal(report.projectExists, true);
+    assert.ok(!report.findings.some((f) => f.scope === "project"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
