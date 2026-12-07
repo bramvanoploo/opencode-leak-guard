@@ -4,13 +4,14 @@
 
 - **Settings → Leak Guard**:
   - Toggle Leak Guard on/off or switch between **Balanced**, **Maximum Lockdown**, and **Audit Only** presets.
-  - Show or hide the **prompt bubble** and the **header toggle button** under **Interface** (`showBubble` / `showHeaderButton` in `leak-guard.json`).
+  - Configure **Data Leak Rules** (`websearch`, `webfetch`, blocked websites, remote Git links, external integrations, push notifications) and **AI Privacy & Secret Scanning** (`secretScan`, **Local-only AI models**, **Approved private AI servers**).
+  - Expand **Advanced protection options** to configure private network IP blocking (SSRF), skills access, custom secret regexes, and per-project `leak-guard.json` loading.
+  - View **OpenCode Security Check** (`opencode.json` audit findings with severity filter & search) and click **Apply Hardened Config**.
+  - Inspect, filter (`all`, `blocked`, `redacted`, `allowed`), search, and clear the bounded **Activity Log**.
+  - Show or hide the **prompt bubble** and the **header toggle button** under **Display & Controls** (`showBubble` / `showHeaderButton` in `leak-guard.json`) or open `leak-guard.json`.
   - Install missing companion plugins (`opencode-sandbox`, `opencode-mcp-sandbox`), check npm for updates, and update `opencode-leak-guard` or companion plugins (**Check Updates**, **Update Leak Guard**, **Update All**).
-  - View `opencode.json` audit findings and click **Apply Hardened Config**.
-  - Configure per-channel modes (`websearch`, `webfetch`, `references`, `integrations`, `push`, `llmGuard`) and denied domains.
-  - Inspect and filter the bounded activity log (`all`, `blocked`, `redacted`, `allowed`).
-- **Composer Pill**: shows active protection status and audit warning count; clicking opens **Settings → Leak Guard**. Hide it with the **Show prompt bubble** setting or `"showBubble": false`.
-- **Titlebar Button**: green (`Leak Guard active`), amber (`Leak Guard warnings`), or red (`Leak Guard off`). Hide it with the **Show header toggle button** setting or `"showHeaderButton": false`.
+- **Composer Pill**: shows active protection status and audit warning count; clicking reveals per-channel status rows, quick toggle, or opens **Settings → Leak Guard**. Hide it with the **Show prompt bubble** setting or `"showBubble": false`.
+- **Titlebar Button**: green (`Leak Guard active`), amber (`Leak Guard warnings (...)`), or red (`Leak Guard off`). Hide it with the **Show header toggle button** setting or `"showHeaderButton": false`.
 
 ## TUI Command Palette & Slash Commands
 

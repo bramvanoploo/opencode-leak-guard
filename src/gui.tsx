@@ -10,12 +10,15 @@ import {
   type Context as GuiPluginContext,
   type IconName,
 } from "@opencode/plugin/gui";
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 
-import { formatAuditLogEntry, type AuditLogFilter } from "./audit-log.js";
+import { type AuditLogFilter } from "./audit-log.js";
+
+function formatLogTimestamp(ts: string): string {
+  return ts.replace("T", " ").slice(0, 19);
+}
 import { cloneConfig, createDefaultConfig, PRESETS, type LeakGuardConfig, type PresetId } from "./config.js";
 import {
-  formatListInput,
   formatRpcError,
   getOutdatedPlugins,
   LeakGuardRpc,
@@ -55,6 +58,12 @@ const LEAK_GUARD_LINKS: ReadonlyArray<{
   },
 ];
 
+const PRESET_COPY: Record<PresetId, string> = {
+  balanced: "Blocks web search, remote links, integrations & push; guards web fetches and blocks secret leaks.",
+  lockdown: "Blocks all web access and external links, and requires local or approved AI servers only.",
+  "audit-only": "Allows all tools while still logging activity and checking your OpenCode config for risks.",
+};
+
 const DEFAULT_STATUS: LeakGuardStatusPayload = {
   enabled: true,
   configPath: "",
@@ -75,57 +84,332 @@ const DEFAULT_STATUS: LeakGuardStatusPayload = {
   companions: [],
 };
 
+const PALETTE = {
+  safe: { color: "#3f8f5b", rgb: "63, 143, 91" },
+  caution: { color: "#c28a2b", rgb: "194, 138, 43" },
+  danger: { color: "#d0605e", rgb: "185, 74, 72" },
+  info: { color: "#8a99ad", rgb: "130, 145, 165" },
+} as const;
+
 const AUDIT_SEVERITY_STYLES = {
   high: {
-    bg: "rgba(185, 74, 72, 0.08)",
-    bgActive: "rgba(185, 74, 72, 0.16)",
-    border: "rgba(185, 74, 72, 0.25)",
-    borderActive: "rgba(185, 74, 72, 0.65)",
-    badge: "#d0605e",
+    bg: `rgba(${PALETTE.danger.rgb}, 0.08)`,
+    bgActive: `rgba(${PALETTE.danger.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.danger.rgb}, 0.25)`,
+    borderActive: `rgba(${PALETTE.danger.rgb}, 0.65)`,
+    badge: PALETTE.danger.color,
   },
   medium: {
-    bg: "rgba(194, 138, 43, 0.08)",
-    bgActive: "rgba(194, 138, 43, 0.16)",
-    border: "rgba(194, 138, 43, 0.25)",
-    borderActive: "rgba(194, 138, 43, 0.65)",
-    badge: "#c28a2b",
+    bg: `rgba(${PALETTE.caution.rgb}, 0.08)`,
+    bgActive: `rgba(${PALETTE.caution.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.caution.rgb}, 0.25)`,
+    borderActive: `rgba(${PALETTE.caution.rgb}, 0.65)`,
+    badge: PALETTE.caution.color,
   },
   info: {
-    bg: "rgba(130, 145, 165, 0.07)",
-    bgActive: "rgba(130, 145, 165, 0.15)",
-    border: "rgba(130, 145, 165, 0.22)",
-    borderActive: "rgba(130, 145, 165, 0.55)",
-    badge: "#8a99ad",
+    bg: `rgba(${PALETTE.info.rgb}, 0.07)`,
+    bgActive: `rgba(${PALETTE.info.rgb}, 0.15)`,
+    border: `rgba(${PALETTE.info.rgb}, 0.22)`,
+    borderActive: `rgba(${PALETTE.info.rgb}, 0.55)`,
+    badge: PALETTE.info.color,
   },
 } as const;
 
 const ACTIVITY_OUTCOME_STYLES = {
-  blocked: { bg: "rgba(185, 74, 72, 0.08)", border: "rgba(185, 74, 72, 0.25)", badge: "#d0605e" },
-  redacted: { bg: "rgba(194, 138, 43, 0.08)", border: "rgba(194, 138, 43, 0.25)", badge: "#c28a2b" },
-  warning: { bg: "rgba(194, 138, 43, 0.08)", border: "rgba(194, 138, 43, 0.25)", badge: "#c28a2b" },
-  allowed: { bg: "rgba(63, 143, 91, 0.08)", border: "rgba(63, 143, 91, 0.25)", badge: "#3f8f5b" },
+  blocked: {
+    bg: `rgba(${PALETTE.danger.rgb}, 0.08)`,
+    border: `rgba(${PALETTE.danger.rgb}, 0.25)`,
+    badge: PALETTE.danger.color,
+  },
+  redacted: {
+    bg: `rgba(${PALETTE.caution.rgb}, 0.08)`,
+    border: `rgba(${PALETTE.caution.rgb}, 0.25)`,
+    badge: PALETTE.caution.color,
+  },
+  warning: {
+    bg: `rgba(${PALETTE.caution.rgb}, 0.08)`,
+    border: `rgba(${PALETTE.caution.rgb}, 0.25)`,
+    badge: PALETTE.caution.color,
+  },
+  allowed: {
+    bg: `rgba(${PALETTE.safe.rgb}, 0.08)`,
+    border: `rgba(${PALETTE.safe.rgb}, 0.25)`,
+    badge: PALETTE.safe.color,
+  },
 } as const;
 
 const SEGMENT_TONES = {
-  safe: { bg: "rgba(63, 143, 91, 0.16)", border: "rgba(63, 143, 91, 0.55)", color: "#3f8f5b" },
-  caution: { bg: "rgba(194, 138, 43, 0.16)", border: "rgba(194, 138, 43, 0.55)", color: "#c28a2b" },
-  open: { bg: "rgba(185, 74, 72, 0.16)", border: "rgba(185, 74, 72, 0.55)", color: "#d0605e" },
+  safe: {
+    bg: `rgba(${PALETTE.safe.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.safe.rgb}, 0.55)`,
+    color: PALETTE.safe.color,
+  },
+  caution: {
+    bg: `rgba(${PALETTE.caution.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.caution.rgb}, 0.55)`,
+    color: PALETTE.caution.color,
+  },
+  open: {
+    bg: `rgba(${PALETTE.danger.rgb}, 0.16)`,
+    border: `rgba(${PALETTE.danger.rgb}, 0.55)`,
+    color: PALETTE.danger.color,
+  },
   neutral: { bg: "var(--surface-raised-base)", border: "var(--border-strong-base)", color: "inherit" },
 } as const;
 
+const BADGE_TONES = {
+  safe: {
+    color: PALETTE.safe.color,
+    bg: `rgba(${PALETTE.safe.rgb}, 0.14)`,
+    border: `rgba(${PALETTE.safe.rgb}, 0.35)`,
+  },
+  caution: {
+    color: PALETTE.caution.color,
+    bg: `rgba(${PALETTE.caution.rgb}, 0.14)`,
+    border: `rgba(${PALETTE.caution.rgb}, 0.35)`,
+  },
+  danger: {
+    color: PALETTE.danger.color,
+    bg: `rgba(${PALETTE.danger.rgb}, 0.14)`,
+    border: `rgba(${PALETTE.danger.rgb}, 0.35)`,
+  },
+  neutral: {
+    color: "inherit",
+    bg: "var(--surface-raised-base)",
+    border: "var(--border-weak-base)",
+  },
+} as const;
+
+type BadgeTone = keyof typeof BADGE_TONES;
 type SegmentTone = keyof typeof SEGMENT_TONES;
 
+const ITEM_CARD_STYLE = {
+  padding: "12px",
+  "border-radius": "8px",
+  border: "1px solid var(--border-weak-base)",
+  background: "var(--surface-base)",
+} as const;
+
+function SettingsCard(props: {
+  id?: string;
+  border?: string;
+  background?: string;
+  children?: JSX.Element;
+}) {
+  // data-action mirrors id: settings-search entries reveal rows by data-action, not DOM id.
+  return (
+    <div
+      id={props.id}
+      data-action={props.id}
+      style={{
+        border: props.border ?? "1px solid var(--border-weak-base)",
+        ...(props.background ? { background: props.background } : {}),
+        "border-radius": "10px",
+        padding: "16px",
+        display: "flex",
+        "flex-direction": "column",
+        gap: "12px",
+      }}
+    >
+      {props.children}
+    </div>
+  );
+}
+
+function StatusBadge(props: { tone: BadgeTone; label: string; dot?: boolean }) {
+  const palette = () => BADGE_TONES[props.tone];
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        gap: "5px",
+        "font-size": "11px",
+        padding: "2px 8px",
+        "border-radius": "999px",
+        color: palette().color,
+        background: palette().bg,
+        border: `1px solid ${palette().border}`,
+        "font-weight": 600,
+        "white-space": "nowrap",
+      }}
+    >
+      <Show when={props.dot}>
+        <span
+          style={{
+            width: "6px",
+            height: "6px",
+            "border-radius": "999px",
+            background: palette().color,
+            "flex-shrink": 0,
+          }}
+        />
+      </Show>
+      {props.label}
+    </span>
+  );
+}
+
+function InfoTip(props: { ui: GuiPluginContext["ui"]; text: string }) {
+  const icon = () =>
+    props.ui.Icon ? (
+      <props.ui.Icon name="info" size="small" />
+    ) : (
+      <span style={{ "font-size": "11px", "font-weight": 600 }}>?</span>
+    );
+  const trigger = (
+    <span
+      tabindex="0"
+      role="note"
+      aria-label={props.text}
+      style={{
+        display: "inline-flex",
+        "align-items": "center",
+        "justify-content": "center",
+        opacity: 0.6,
+        cursor: "help",
+        "vertical-align": "middle",
+      }}
+    >
+      {icon()}
+    </span>
+  );
+  return props.ui.Tooltip ? (
+    <props.ui.Tooltip value={props.text}>{trigger}</props.ui.Tooltip>
+  ) : (
+    trigger
+  );
+}
+
+function CalloutBanner(props: { tone: "danger" | "caution"; title?: string; message: string }) {
+  const accent = () => PALETTE[props.tone];
+  return (
+    <div
+      style={{
+        "font-size": "12px",
+        "line-height": "1.45",
+        padding: "10px 12px",
+        "border-radius": "8px",
+        background: `rgba(${accent().rgb}, 0.08)`,
+        border: `1px solid rgba(${accent().rgb}, 0.28)`,
+        "border-left": `3px solid ${accent().color}`,
+      }}
+    >
+      <Show when={props.title}>
+        <strong style={{ color: accent().color }}>{props.title}: </strong>
+      </Show>
+      <span>{props.message}</span>
+    </div>
+  );
+}
+
+function StatPill(props: { label: string; value: string; tone?: BadgeTone }) {
+  const dotColor = () =>
+    props.tone && props.tone !== "neutral" ? BADGE_TONES[props.tone].color : undefined;
+  return (
+    <div
+      style={{
+        flex: "1 1 130px",
+        padding: "8px 12px",
+        "border-radius": "8px",
+        border: "1px solid var(--border-weak-base)",
+        background: "var(--surface-base)",
+        display: "flex",
+        "flex-direction": "column",
+        gap: "2px",
+      }}
+    >
+      <div style={{ "font-size": "11px", opacity: 0.68 }}>{props.label}</div>
+      <div
+        style={{
+          display: "flex",
+          "align-items": "center",
+          gap: "6px",
+          "font-size": "13px",
+          "font-weight": 600,
+        }}
+      >
+        <Show when={dotColor()}>
+          <span
+            style={{
+              width: "7px",
+              height: "7px",
+              "border-radius": "999px",
+              background: dotColor(),
+              "flex-shrink": 0,
+            }}
+          />
+        </Show>
+        <span>{props.value}</span>
+      </div>
+    </div>
+  );
+}
+
+function CardHeader(props: {
+  ui: GuiPluginContext["ui"];
+  icon?: IconName;
+  title: string;
+  description?: string;
+  badge?: { tone: BadgeTone; label: string; dot?: boolean };
+  actions?: JSX.Element;
+}) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        "justify-content": "space-between",
+        "align-items": "flex-start",
+        gap: "12px",
+        "flex-wrap": "wrap",
+      }}
+    >
+      <div style={{ flex: "1 1 240px" }}>
+        <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+          <Show when={props.icon && props.ui.Icon}>
+            <span style={{ display: "inline-flex", opacity: 0.85 }}>
+              <props.ui.Icon name={props.icon!} size="normal" />
+            </span>
+          </Show>
+          <div style={{ "font-weight": 600, "font-size": "14px" }}>{props.title}</div>
+          <Show when={props.badge}>
+            {(b) => <StatusBadge tone={b().tone} label={b().label} dot={b().dot} />}
+          </Show>
+        </div>
+        <Show when={props.description}>
+          <div style={{ "font-size": "12px", opacity: 0.72, "line-height": "1.45", "margin-top": "3px" }}>
+            {props.description}
+          </div>
+        </Show>
+      </div>
+      <Show when={props.actions !== undefined}>
+        <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
+          {props.actions}
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+interface SegmentedOption<T extends string> {
+  value: T;
+  label: string;
+  tone?: SegmentTone;
+  tooltip?: string;
+}
+
 function SegmentedControl<T extends string>(props: {
+  ui?: GuiPluginContext["ui"];
   value: T;
   disabled?: boolean;
-  options: readonly { value: T; label: string; tone?: SegmentTone }[];
+  options: readonly SegmentedOption<T>[];
   onChange: (value: T) => void;
 }) {
   return (
     <div
       style={{
         display: "inline-flex",
-        gap: "4px",
+        gap: "3px",
         padding: "2px",
         "border-radius": "8px",
         border: "1px solid var(--border-weak-base)",
@@ -136,10 +420,11 @@ function SegmentedControl<T extends string>(props: {
         {(opt) => {
           const active = () => props.value === opt.value;
           const t = SEGMENT_TONES[opt.tone ?? "neutral"];
-          return (
+          const button = (
             <button
               type="button"
               disabled={props.disabled}
+              aria-pressed={active()}
               onClick={() => {
                 if (!active()) props.onChange(opt.value);
               }}
@@ -153,13 +438,76 @@ function SegmentedControl<T extends string>(props: {
                 opacity: active() ? 1 : 0.75,
                 "font-weight": active() ? 600 : 400,
                 cursor: props.disabled ? "default" : "pointer",
+                "white-space": "nowrap",
               }}
             >
               {opt.label}
             </button>
           );
+          return opt.tooltip && props.ui?.Tooltip ? (
+            <props.ui.Tooltip value={opt.tooltip}>{button}</props.ui.Tooltip>
+          ) : (
+            button
+          );
         }}
       </For>
+    </div>
+  );
+}
+
+function SettingRow(props: {
+  ui?: GuiPluginContext["ui"];
+  id?: string;
+  title: string;
+  description?: string;
+  descriptionFont?: string;
+  tip?: string;
+  divided?: boolean;
+  children?: unknown;
+}) {
+  // data-action mirrors id: settings-search entries reveal rows by data-action, not DOM id.
+  return (
+    <div
+      id={props.id}
+      data-action={props.id}
+      style={{
+        display: "flex",
+        "justify-content": "space-between",
+        "align-items": "center",
+        "font-size": "13px",
+        gap: "12px",
+        "flex-wrap": "wrap",
+        ...(props.divided
+          ? { "padding-top": "10px", "border-top": "1px solid var(--border-weak-base)" }
+          : {}),
+      }}
+    >
+      <div style={{ flex: "1 1 240px" }}>
+        <div style={{ display: "flex", "align-items": "center", gap: "6px", "font-weight": 500 }}>
+          <span>{props.title}</span>
+          <Show when={props.tip && props.ui}>
+            <InfoTip ui={props.ui!} text={props.tip!} />
+          </Show>
+        </div>
+        <Show when={props.description}>
+          <div
+            style={{
+              "font-size": "12px",
+              opacity: 0.72,
+              "line-height": "1.4",
+              "margin-top": "2px",
+              ...(props.descriptionFont ? { "font-family": props.descriptionFont } : {}),
+            }}
+          >
+            {props.description}
+          </div>
+        </Show>
+      </div>
+      <Show when={props.children !== undefined}>
+        <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+          {props.children as never}
+        </div>
+      </Show>
     </div>
   );
 }
@@ -217,13 +565,16 @@ function isValidLlmEndpointUrl(raw: string): boolean {
   }
 }
 
-function PolicyListEditorView(props: {
+function RuleListEditor(props: {
   ui: GuiPluginContext["ui"];
   monoFont: string;
   title: string;
   description: string;
+  tip?: string;
   placeholder: string;
   emptyText: string;
+  divided?: boolean;
+  splitCommas?: boolean;
   busy: () => boolean;
   items: () => string[];
   onSave: (next: string[]) => boolean | Promise<boolean>;
@@ -231,20 +582,36 @@ function PolicyListEditorView(props: {
   const [draft, setDraft] = createSignal("");
   const addItem = async () => {
     if (props.busy()) return;
-    const val = draft().trim();
-    if (!val) return;
+    const raw = draft().trim();
+    if (!raw) return;
+    const entries = props.splitCommas === false ? [raw] : parseListInput(raw);
+    if (entries.length === 0) return;
     const current = props.items();
-    if (current.includes(val)) {
+    const merged = [...current];
+    let added = false;
+    for (const val of entries) {
+      if (!merged.includes(val)) {
+        merged.push(val);
+        added = true;
+      }
+    }
+    if (!added) {
       setDraft("");
       return;
     }
-    const saved = await props.onSave([...current, val]);
+    const saved = await props.onSave(merged);
     if (saved !== false) {
       setDraft("");
     }
   };
   return (
-    <props.ui.SettingsRow title={props.title} description={props.description}>
+    <SettingRow
+      ui={props.ui}
+      title={props.title}
+      description={props.description}
+      tip={props.tip}
+      divided={props.divided}
+    >
       <div
         style={{
           display: "flex",
@@ -269,11 +636,14 @@ function PolicyListEditorView(props: {
             "box-sizing": "border-box",
           }}
         >
-          {props.items().length === 0 ? (
-            <div style={{ opacity: "0.6", "font-size": "12px", padding: "2px 0" }}>
-              {props.emptyText}
-            </div>
-          ) : (
+          <Show
+            when={props.items().length > 0}
+            fallback={
+              <div style={{ opacity: "0.6", "font-size": "12px", padding: "2px 0" }}>
+                {props.emptyText}
+              </div>
+            }
+          >
             <For each={props.items()}>
               {(item) => (
                 <div
@@ -309,7 +679,7 @@ function PolicyListEditorView(props: {
                 </div>
               )}
             </For>
-          )}
+          </Show>
         </div>
         <div
           style={{
@@ -332,6 +702,7 @@ function PolicyListEditorView(props: {
           </div>
           <props.ui.Button
             variant="neutral"
+            size="small"
             disabled={props.busy()}
             onClick={() => void addItem()}
           >
@@ -339,7 +710,7 @@ function PolicyListEditorView(props: {
           </props.ui.Button>
         </div>
       </div>
-    </props.ui.SettingsRow>
+    </SettingRow>
   );
 }
 
@@ -349,11 +720,14 @@ export default Plugin.define({
     const [busy, setBusy] = createSignal(false);
     const [logs, setLogs] = createSignal<LeakGuardLogsPayload | null>(null);
     const [logFilter, setLogFilter] = createSignal<AuditLogFilter>("all");
+    const [logQuery, setLogQuery] = createSignal("");
     const [auditSeverityFilter, setAuditSeverityFilter] = createSignal<"all" | "high" | "medium" | "info">("all");
     const [auditSearch, setAuditSearch] = createSignal("");
     const [auditExpanded, setAuditExpanded] = createSignal(false);
     const [logsExpanded, setLogsExpanded] = createSignal(false);
-    const [deniedDomainsDraft, setDeniedDomainsDraft] = createSignal<string | null>(null);
+    const [advancedOpen, setAdvancedOpen] = createSignal(false);
+
+    const monoFont = () => ctx.appearance?.font("mono") ?? "monospace";
 
     const rpc = () =>
       ctx.client.rpc(LeakGuardRpc as never) as unknown as Record<
@@ -384,6 +758,7 @@ export default Plugin.define({
     };
 
     const runAction = async (label: string, fn: () => Promise<unknown>): Promise<boolean> => {
+      if (busy()) return false;
       setBusy(true);
       try {
         const res = (await fn()) as LeakGuardActionResult;
@@ -410,28 +785,107 @@ export default Plugin.define({
     };
 
     const updateField = (mutate: (draft: LeakGuardConfig) => void, label: string): Promise<boolean> => {
+      // Before the first status lands, status().config is still defaults; saving it would clobber the saved config.
+      if (busy() || !status().configPath) return Promise.resolve(false);
       const draft = cloneConfig(status().config);
       mutate(draft);
       return runAction(label, () => rpc().updateConfig({ config: draft }, rpcOptions()));
     };
 
-    const toggleEnabled = () => {
+    const setEnabled = (nextEnabled: boolean) => {
       if (busy()) return;
-      const nextEnabled = !status().enabled;
       void runAction(
         nextEnabled ? "Enable Leak Guard" : "Pause Leak Guard",
         () => rpc().setEnabled({ enabled: nextEnabled }, rpcOptions()),
       );
     };
 
+    const toggleEnabled = () => setEnabled(!status().enabled);
+
+    const openConfigFile = async () => {
+      const path = status().configPath;
+      if (!path) return;
+      try {
+        if (ctx.desktop) {
+          await ctx.desktop.launch(path);
+          return;
+        }
+        await ctx.system.copy(path);
+        ctx.toast.show({
+          title: "Leak Guard",
+          description: `Copied config path: ${path}`,
+          duration: 3000,
+        });
+      } catch (error) {
+        ctx.toast.show({
+          title: "Leak Guard",
+          description: `Could not open ${path}: ${formatRpcError(error)}`,
+          variant: "error",
+          duration: 5000,
+        });
+      }
+    };
+
+    void refreshStatus();
+    void refreshLogs();
+
+    let effectInitialized = false;
     createEffect(() => {
-      void refreshStatus();
-      void refreshLogs();
+      void ctx.sessions.current()?.directory;
+      if (effectInitialized) {
+        void refreshStatus();
+        void refreshLogs();
+      }
+      effectInitialized = true;
       const timer = setInterval(() => {
         void refreshStatus();
       }, 15000);
+      (timer as { unref?: () => void }).unref?.();
       onCleanup(() => clearInterval(timer));
     });
+
+    const getProtectionState = (s: LeakGuardStatusPayload): {
+      label: string;
+      tone: BadgeTone;
+      pillTone: ComposerPillTone;
+      pillLabel: string;
+      titlebarLabel: string;
+    } => {
+      if (!s.enabled) {
+        return {
+          label: "Paused",
+          tone: "danger",
+          pillTone: "danger",
+          pillLabel: "Leak Guard (off)",
+          titlebarLabel: "Leak Guard off",
+        };
+      }
+      if (s.config.preset === "audit-only" || s.config.llmGuard.secretScan === "off") {
+        return {
+          label: "Partially protected",
+          tone: "caution",
+          pillTone: "warning",
+          pillLabel: "Leak Guard (partial)",
+          titlebarLabel: "Leak Guard warnings (partial)",
+        };
+      }
+      if (s.audit.highCount > 0) {
+        return {
+          label: "Action recommended",
+          tone: "caution",
+          pillTone: "warning",
+          pillLabel: `Leak Guard (${s.audit.highCount} audit)`,
+          titlebarLabel: `Leak Guard warnings (${s.audit.highCount})`,
+        };
+      }
+      return {
+        label: "Protected",
+        tone: "safe",
+        pillTone: "success",
+        pillLabel: "Leak Guard",
+        titlebarLabel: "Leak Guard active",
+      };
+    };
 
     ctx.add(Style, TITLEBAR_PILL_CSS);
 
@@ -440,6 +894,26 @@ export default Plugin.define({
       title: "Leak Guard",
       icon: "shield",
       entries: [
+        {
+          id: "leak-guard-enabled",
+          title: "Enable Leak Guard",
+          description: "Stop secrets and private data from leaking to the internet",
+        },
+        {
+          id: "channel-policies",
+          title: "Data leak rules",
+          description: "Control web search, web fetch, remote Git links, integrations, and notifications",
+        },
+        {
+          id: "ai-privacy",
+          title: "AI privacy & secret scanning",
+          description: "Scan outgoing prompts for API keys and optionally restrict to local AI servers",
+        },
+        {
+          id: "security-check",
+          title: "OpenCode security check",
+          description: "Audit and harden opencode.json settings in one click",
+        },
         {
           id: "show-bubble",
           title: "Show prompt bubble",
@@ -457,7 +931,45 @@ export default Plugin.define({
         const audit = () => status().audit;
         const companions = () => status().companions ?? [];
         const missingCompanions = () => companions().filter((c) => !c.installed);
+        // The suite is the companions plus Leak Guard itself; derive it so the badge follows the plugin list.
+        const suiteTotal = () => companions().length + 1;
         const outdatedPlugins = () => getOutdatedPlugins(status());
+
+        const heroBadge = () => getProtectionState(s());
+
+        const secretScanStatus = (): { label: string; tone: BadgeTone } => {
+          const mode = cfg().llmGuard.secretScan;
+          if (mode === "block") return { label: "Blocking secrets", tone: "safe" };
+          if (mode === "redact") return { label: "Hiding secrets", tone: "caution" };
+          return { label: "Scanning off", tone: "danger" };
+        };
+
+        const auditStatus = (): { label: string; tone: BadgeTone } => {
+          const { highCount, mediumCount } = audit();
+          if (highCount > 0) return { label: `${highCount} high · ${mediumCount} medium`, tone: "danger" };
+          if (mediumCount > 0) return { label: `${mediumCount} medium`, tone: "caution" };
+          return { label: "All checks passed", tone: "safe" };
+        };
+
+        const RuleList = (
+          p: Omit<Parameters<typeof RuleListEditor>[0], "ui" | "monoFont" | "busy">,
+        ) => (
+          <RuleListEditor
+            ui={ctx.ui}
+            monoFont={monoFont()}
+            busy={busy}
+            title={p.title}
+            description={p.description}
+            tip={p.tip}
+            placeholder={p.placeholder}
+            emptyText={p.emptyText}
+            divided={p.divided}
+            splitCommas={p.splitCommas}
+            items={p.items}
+            onSave={p.onSave}
+          />
+        );
+
         const filteredFindings = () => {
           const sev = auditSeverityFilter();
           const q = auditSearch().trim().toLowerCase();
@@ -475,52 +987,824 @@ export default Plugin.define({
           });
         };
 
+        const filteredLogEntries = () => {
+          const entries = logs()?.entries ?? [];
+          const q = logQuery().trim().toLowerCase();
+          if (!q) return entries;
+          return entries.filter(
+            (e) =>
+              e.category.toLowerCase().includes(q) ||
+              e.target.toLowerCase().includes(q) ||
+              e.reason.toLowerCase().includes(q) ||
+              e.outcome.toLowerCase().includes(q),
+          );
+        };
+
+        const activePresetLabel = () => {
+          const id = cfg().preset;
+          return PRESETS.find((p) => p.id === id)?.name ?? "Custom";
+        };
+
         return (
-          <div style={{ display: "flex", "flex-direction": "column", gap: "16px", padding: "12px 0" }}>
-            {/* Status & Presets */}
-            <div style={{ border: "1px solid var(--border-weak-base)", "border-radius": "10px", padding: "14px" }}>
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "12px" }}>
-                <div>
-                  <div style={{ "font-weight": 600, "font-size": "14px" }}>Leak Guard Protection</div>
-                  <div style={{ "font-size": "12px", opacity: 0.75 }}>
-                    Closes websearch, webfetch redirects, remote Git references, integrations, push notifications, and LLM secret leaks.
-                  </div>
-                </div>
-                <ctx.ui.Button
-                  variant={s().enabled ? "neutral" : "contrast"}
+          <div style={{ display: "flex", "flex-direction": "column", gap: "14px", padding: "12px 0" }}>
+            {/* 1. Status Hero & Presets */}
+            <SettingsCard>
+              <CardHeader
+                ui={ctx.ui}
+                icon="shield"
+                title="Leak Guard"
+                badge={{ ...heroBadge(), dot: true }}
+                description="Stops API keys, passwords, and private data from leaking through web searches, web fetches, integrations, or AI requests."
+                actions={
+                  <ctx.ui.Tooltip value="Refresh Leak Guard status and audit">
+                    <ctx.ui.Button
+                      variant="neutral"
+                      size="small"
+                      icon="refresh"
+                      disabled={busy()}
+                      onClick={() => {
+                        void refreshStatus();
+                        void refreshLogs();
+                      }}
+                    >
+                      Refresh
+                    </ctx.ui.Button>
+                  </ctx.ui.Tooltip>
+                }
+              />
+
+              <Show when={s().configError}>
+                <CalloutBanner
+                  tone="danger"
+                  title="Configuration error"
+                  message={s().configError!}
+                />
+              </Show>
+
+              <Show when={s().warnings.length > 0}>
+                <CalloutBanner
+                  tone="caution"
+                  title="Notice"
+                  message={s().warnings.join(" ")}
+                />
+              </Show>
+
+              <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+                <StatPill
+                  label="Protection level"
+                  value={s().enabled ? activePresetLabel() : "Paused"}
+                  tone={!s().enabled ? "danger" : cfg().preset === "audit-only" ? "caution" : "safe"}
+                />
+                <StatPill
+                  label="Secret scanning"
+                  value={secretScanStatus().label}
+                  tone={secretScanStatus().tone}
+                />
+                <StatPill
+                  label="Config security check"
+                  value={auditStatus().label}
+                  tone={auditStatus().tone}
+                />
+              </div>
+
+              <SettingRow
+                ui={ctx.ui}
+                id="leak-guard-enabled"
+                title="Enable Leak Guard"
+                description="Keep outbound leak protection and secret scanning active."
+                divided
+              >
+                <ctx.ui.Switch
+                  label="Enable Leak Guard"
+                  hideLabel
+                  checked={s().enabled}
                   disabled={busy()}
-                  onClick={toggleEnabled}
+                  onChange={setEnabled}
+                />
+              </SettingRow>
+
+              {/* Protection Level Presets */}
+              <div style={{ "padding-top": "10px", "border-top": "1px solid var(--border-weak-base)" }}>
+                <div style={{ "font-size": "12px", "font-weight": 600, "margin-bottom": "8px", opacity: 0.8 }}>
+                  Quick Protection Levels
+                </div>
+                <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+                  <For each={PRESETS}>
+                    {(preset) => {
+                      const summary = PRESET_COPY[preset.id];
+                      const isActive = () => cfg().preset === preset.id;
+                      const presetTone = preset.id === "audit-only" ? "caution" : "safe";
+                      const presetPalette = PALETTE[presetTone];
+                      return (
+                        <button
+                          type="button"
+                          disabled={busy()}
+                          onClick={() =>
+                            void runAction(`Apply ${preset.name}`, () =>
+                              rpc().applyPreset({ preset: preset.id as PresetId }, rpcOptions()),
+                            )
+                          }
+                          style={{
+                            flex: "1 1 180px",
+                            "text-align": "left",
+                            padding: "10px 12px",
+                            "border-radius": "8px",
+                            border: isActive()
+                              ? `1px solid rgba(${presetPalette.rgb}, 0.55)`
+                              : "1px solid var(--border-weak-base)",
+                            background: isActive()
+                              ? `rgba(${presetPalette.rgb}, 0.08)`
+                              : "var(--surface-base)",
+                            color: "inherit",
+                            cursor: busy() ? "default" : "pointer",
+                            display: "flex",
+                            "flex-direction": "column",
+                            gap: "4px",
+                          }}
+                        >
+                          <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                            <strong style={{ "font-size": "12px" }}>{preset.name}</strong>
+                            <Show when={isActive()}>
+                              <StatusBadge tone={presetTone} label="Active" />
+                            </Show>
+                          </div>
+                          <div style={{ "font-size": "11px", opacity: 0.75, "line-height": "1.35" }}>
+                            {summary}
+                          </div>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </div>
+            </SettingsCard>
+
+            {/* 2. Data Leak Rules */}
+            <SettingsCard id="channel-policies">
+              <CardHeader
+                ui={ctx.ui}
+                icon="sliders"
+                title="Data Leak Rules"
+                description="Choose how OpenCode handles web searches, web links, external services, and notifications."
+              />
+
+              <SettingRow
+                ui={ctx.ui}
+                title="Web & code search"
+                description="Control whether the AI can send search queries to external web or code search engines."
+                divided
+              >
+                <SegmentedControl
+                  ui={ctx.ui}
+                  value={cfg().websearch.mode}
+                  disabled={busy()}
+                  options={[
+                    { value: "block", label: "Block", tone: "safe", tooltip: "Block all web and code search tools" },
+                    { value: "prompt", label: "Ask first", tone: "caution", tooltip: "Ask your permission before each search" },
+                    { value: "allow", label: "Allow", tone: "open", tooltip: "Allow searches without asking" },
+                  ]}
+                  onChange={(v) => updateField((d) => { d.websearch.mode = v; }, "Update websearch mode")}
+                />
+              </SettingRow>
+
+              <SettingRow
+                ui={ctx.ui}
+                title="Web page fetching"
+                description="Control how the AI opens web pages. 'Safe redirects' stops links from redirecting to blocked or private sites."
+                tip="Some websites redirect to internal network addresses or tracking URLs. Safe redirects checks every hop before following it."
+                divided
+              >
+                <SegmentedControl
+                  ui={ctx.ui}
+                  value={cfg().webfetch.mode}
+                  disabled={busy()}
+                  options={[
+                    { value: "redirect-guard", label: "Safe redirects", tone: "safe" },
+                    { value: "block", label: "Block", tone: "safe" },
+                    { value: "allow", label: "Allow", tone: "open" },
+                  ]}
+                  onChange={(v) => updateField((d) => { d.webfetch.mode = v; }, "Update webfetch mode")}
+                />
+              </SettingRow>
+
+              <RuleList
+                title="Blocked websites (WebFetch)"
+                description="Websites that OpenCode is never allowed to fetch (supports wildcards like *.ngrok.io)."
+                placeholder="e.g. pastebin.com or *.ngrok.io"
+                emptyText="No blocked websites configured"
+                divided
+                items={() => cfg().webfetch.deniedDomains}
+                onSave={(entries) =>
+                  updateField(
+                    (d) => {
+                      d.webfetch.deniedDomains = entries;
+                    },
+                    "Update denied domains",
+                  )
+                }
+              />
+
+              <SettingRow
+                ui={ctx.ui}
+                title="Remote Git links"
+                description="Control whether OpenCode can fetch code or files from external Git repositories."
+                divided
+              >
+                <SegmentedControl
+                  ui={ctx.ui}
+                  value={cfg().references.mode}
+                  disabled={busy()}
+                  options={[
+                    { value: "block-remote", label: "Block remote", tone: "safe" },
+                    { value: "allowlist", label: "Allowlist", tone: "caution" },
+                    { value: "allow", label: "Allow", tone: "open" },
+                  ]}
+                  onChange={(v) => updateField((d) => { d.references.mode = v; }, "Update references mode")}
+                />
+              </SettingRow>
+
+              <Show when={cfg().references.mode === "allowlist"}>
+                <RuleList
+                  title="Allowed remote Git URLs"
+                  description="Only these remote Git URLs or prefixes will be permitted."
+                  placeholder="e.g. https://github.com/my-org/"
+                  emptyText="No remote Git URLs allowed yet"
+                  items={() => cfg().references.allowedUrls}
+                  onSave={(entries) =>
+                    updateField(
+                      (d) => {
+                        d.references.allowedUrls = entries;
+                      },
+                      "Update allowed remote Git URLs",
+                    )
+                  }
+                />
+              </Show>
+
+              <SettingRow
+                ui={ctx.ui}
+                title="External integrations"
+                description="Control third-party service integrations connected to OpenCode."
+                divided
+              >
+                <SegmentedControl
+                  ui={ctx.ui}
+                  value={cfg().integrations.mode}
+                  disabled={busy()}
+                  options={[
+                    { value: "block", label: "Block", tone: "safe" },
+                    { value: "allowlist", label: "Allowlist", tone: "caution" },
+                    { value: "allow", label: "Allow", tone: "open" },
+                  ]}
+                  onChange={(v) => updateField((d) => { d.integrations.mode = v; }, "Update integrations mode")}
+                />
+              </SettingRow>
+
+              <Show when={cfg().integrations.mode === "allowlist"}>
+                <RuleList
+                  title="Allowed integrations"
+                  description="Only integrations matching these IDs will be allowed."
+                  placeholder="e.g. linear or github"
+                  emptyText="No integrations allowed yet"
+                  items={() => cfg().integrations.allowedIds}
+                  onSave={(entries) =>
+                    updateField(
+                      (d) => {
+                        d.integrations.allowedIds = entries;
+                      },
+                      "Update allowed integrations",
+                    )
+                  }
+                />
+              </Show>
+
+              <SettingRow
+                ui={ctx.ui}
+                title="Push notifications"
+                description="Stop private code or API keys from appearing in push notifications."
+                divided
+              >
+                <SegmentedControl
+                  ui={ctx.ui}
+                  value={cfg().push.mode}
+                  disabled={busy()}
+                  options={[
+                    { value: "block", label: "Block", tone: "safe" },
+                    { value: "redact", label: "Hide secrets", tone: "caution" },
+                    { value: "allow", label: "Allow", tone: "open" },
+                  ]}
+                  onChange={(v) => updateField((d) => { d.push.mode = v; }, "Update push mode")}
+                />
+              </SettingRow>
+            </SettingsCard>
+
+            {/* 3. AI Privacy & Secret Scanning */}
+            <SettingsCard id="ai-privacy">
+              <CardHeader
+                ui={ctx.ui}
+                icon="key"
+                title="AI Privacy & Secret Scanning"
+                badge={{ ...secretScanStatus(), dot: true }}
+                description="Protects API keys, passwords, and private tokens before anything is sent to an AI model."
+              />
+
+              <SettingRow
+                ui={ctx.ui}
+                title="Scan outgoing prompts for secrets"
+                description="Automatically catches API keys, private keys, and access tokens before they leave your computer."
+                tip="Choose 'Block' to stop the message entirely, or 'Redact' to replace detected secrets with placeholders so the message can still go through."
+                divided
+              >
+                <SegmentedControl
+                  ui={ctx.ui}
+                  value={cfg().llmGuard.secretScan}
+                  disabled={busy()}
+                  options={[
+                    { value: "block", label: "Block", tone: "safe" },
+                    { value: "redact", label: "Redact", tone: "caution" },
+                    { value: "off", label: "Off", tone: "open" },
+                  ]}
+                  onChange={(v) => updateField((d) => { d.llmGuard.secretScan = v; }, "Update secret scan")}
+                />
+              </SettingRow>
+
+              <SettingRow
+                ui={ctx.ui}
+                title="Local-only AI models"
+                description="Block cloud AI providers and only allow AI servers running on your computer or approved private servers."
+                divided
+              >
+                <ctx.ui.Switch
+                  label="Local-only AI models"
+                  hideLabel
+                  checked={cfg().llmGuard.localOnly}
+                  disabled={busy()}
+                  onChange={(checked) =>
+                    updateField(
+                      (d) => {
+                        d.llmGuard.localOnly = checked;
+                      },
+                      "Toggle local-only AI models",
+                    )
+                  }
+                />
+              </SettingRow>
+
+              <Show when={cfg().llmGuard.localOnly}>
+                <RuleList
+                  title="Approved private AI servers"
+                  description="Specific server URLs (with optional port) allowed while Local-only AI models is turned on."
+                  tip="Must start with http://, https://, ws://, or wss:// (for example, http://localhost:11434 or https://nas.local:8080)."
+                  placeholder="e.g. https://nas.local:8080 or http://localhost:11434"
+                  emptyText="No approved private AI servers configured"
+                  divided
+                  items={() => cfg().llmGuard.allowedBaseUrls}
+                  onSave={(entries) => {
+                    const invalid = entries.find((entry) => !isValidLlmEndpointUrl(entry));
+                    if (invalid) {
+                      ctx.toast.show({
+                        title: "Leak Guard",
+                        description: `Invalid endpoint URL "${invalid}" (must include http://, https://, ws://, or wss://)`,
+                        variant: "error",
+                        duration: 4000,
+                      });
+                      return false;
+                    }
+                    return updateField(
+                      (d) => {
+                        d.llmGuard.allowedBaseUrls = entries;
+                      },
+                      "Update approved private AI servers",
+                    );
+                  }}
+                />
+              </Show>
+
+              {/* Advanced leak guard options */}
+              <div style={{ "padding-top": "10px", "border-top": "1px solid var(--border-weak-base)" }}>
+                <ctx.ui.Button
+                  variant="ghost"
+                  size="small"
+                  icon={advancedOpen() ? "chevron-down" : "chevron-right"}
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
                 >
-                  {s().enabled ? "Pause" : "Enable"}
+                  Advanced protection options
+                </ctx.ui.Button>
+
+                <Show when={advancedOpen()}>
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "10px", "margin-top": "10px" }}>
+                    <SettingRow
+                      ui={ctx.ui}
+                      title="Block private network IPs in WebFetch"
+                      description="Prevent web fetches from accessing localhost, your home router, or internal company networks."
+                      tip="Protects against SSRF attacks where a malicious link tries to read internal network services."
+                    >
+                      <ctx.ui.Switch
+                        label="Block private IPs in WebFetch"
+                        hideLabel
+                        checked={cfg().webfetch.blockPrivateIps}
+                        disabled={busy()}
+                        onChange={(checked) =>
+                          updateField(
+                            (d) => {
+                              d.webfetch.blockPrivateIps = checked;
+                            },
+                            "Update block private IPs",
+                          )
+                        }
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      ui={ctx.ui}
+                      title="Skills access"
+                      description="Control whether OpenCode can load agent skills."
+                      divided
+                    >
+                      <SegmentedControl
+                        ui={ctx.ui}
+                        value={cfg().skills.mode}
+                        disabled={busy()}
+                        options={[
+                          { value: "block", label: "Block", tone: "safe" },
+                          { value: "allowlist", label: "Allowlist", tone: "caution" },
+                          { value: "allow", label: "Allow", tone: "open" },
+                        ]}
+                        onChange={(v) => updateField((d) => { d.skills.mode = v; }, "Update skills mode")}
+                      />
+                    </SettingRow>
+
+                    <Show when={cfg().skills.mode === "allowlist"}>
+                      <RuleList
+                        title="Allowed skills"
+                        description="Only skills matching these IDs can be loaded."
+                        placeholder="e.g. code-review"
+                        emptyText="No skills allowed yet"
+                        items={() => cfg().skills.allowedIds}
+                        onSave={(entries) =>
+                          updateField(
+                            (d) => {
+                              d.skills.allowedIds = entries;
+                            },
+                            "Update allowed skills",
+                          )
+                        }
+                      />
+                    </Show>
+
+                    <RuleList
+                      title="Custom secret patterns (regex)"
+                      description="Add extra regular expressions to detect company-specific keys or internal tokens."
+                      placeholder="e.g. ACME_KEY_[A-Z0-9]{16}"
+                      emptyText="Using built-in secret detectors only"
+                      splitCommas={false}
+                      divided
+                      items={() => cfg().llmGuard.customPatterns}
+                      onSave={(entries) =>
+                        updateField(
+                          (d) => {
+                            d.llmGuard.customPatterns = entries;
+                          },
+                          "Update custom secret patterns",
+                        )
+                      }
+                    />
+
+                    <SettingRow
+                      ui={ctx.ui}
+                      title="Load per-project leak-guard.json"
+                      description="Allow projects to add stricter rules via .opencode/leak-guard.json (projects can never weaken global safety)."
+                      divided
+                    >
+                      <ctx.ui.Switch
+                        label="Load project leak-guard.json"
+                        hideLabel
+                        checked={cfg().loadProjectConfig}
+                        disabled={busy()}
+                        onChange={(checked) =>
+                          updateField(
+                            (d) => {
+                              d.loadProjectConfig = checked;
+                            },
+                            "Update load project config",
+                          )
+                        }
+                      />
+                    </SettingRow>
+                  </div>
+                </Show>
+              </div>
+            </SettingsCard>
+
+            {/* 4. OpenCode Security Check (Hardening Audit) */}
+            <SettingsCard id="security-check">
+              <CardHeader
+                ui={ctx.ui}
+                icon="checklist"
+                title="OpenCode Security Check"
+                badge={{ ...auditStatus(), dot: true }}
+                description="Checks opencode.json for risky settings and applies safe defaults in one click (a backup is saved automatically)."
+                actions={
+                  <>
+                    <ctx.ui.Tooltip value="Update opencode.json with recommended secure defaults (creates a .bak backup first)">
+                      <ctx.ui.Button
+                        variant={audit().highCount + audit().mediumCount > 0 ? "contrast" : "neutral"}
+                        size="small"
+                        disabled={busy()}
+                        onClick={() =>
+                          void runAction("Harden opencode.json", () =>
+                            rpc().applyHardening({}, rpcOptions()),
+                          )
+                        }
+                      >
+                        Apply Hardened Config
+                      </ctx.ui.Button>
+                    </ctx.ui.Tooltip>
+                    <ctx.ui.Button
+                      variant="neutral"
+                      size="small"
+                      icon={auditExpanded() ? "chevron-down" : "chevron-right"}
+                      onClick={() => setAuditExpanded((v) => !v)}
+                    >
+                      {auditExpanded() ? "Hide details" : `Details (${audit().findings.length})`}
+                    </ctx.ui.Button>
+                  </>
+                }
+              />
+
+              <Show when={auditExpanded()}>
+                <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
+                  <Show when={audit().globalConfigPath}>
+                    <div
+                      style={{
+                        "font-size": "11px",
+                        opacity: 0.7,
+                        "font-family": monoFont(),
+                        "margin-bottom": "8px",
+                        "word-break": "break-all",
+                      }}
+                    >
+                      {`Checked: ${audit().globalConfigPath}`}
+                    </div>
+                  </Show>
+                  <Show
+                    when={audit().findings.length > 0}
+                    fallback={
+                      <div style={{ "font-size": "12px", color: PALETTE.safe.color }}>
+                        No opencode.json hardening issues found.
+                      </div>
+                    }
+                  >
+                    <div style={{ display: "flex", gap: "8px", "align-items": "center", "flex-wrap": "wrap" }}>
+                      <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+                        <For
+                          each={[
+                            { id: "all", label: `All (${audit().findings.length})` },
+                            { id: "high", label: `High (${audit().highCount})` },
+                            { id: "medium", label: `Medium (${audit().mediumCount})` },
+                            { id: "info", label: `Info (${audit().infoCount})` },
+                          ] as const}
+                        >
+                          {(btn) => {
+                            const active = () => auditSeverityFilter() === btn.id;
+                            const sevStyle = btn.id === "all" ? undefined : AUDIT_SEVERITY_STYLES[btn.id];
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => setAuditSeverityFilter(btn.id)}
+                                style={{
+                                  padding: "4px 8px",
+                                  "border-radius": "6px",
+                                  "font-size": "12px",
+                                  background: sevStyle ? (active() ? sevStyle.bgActive : sevStyle.bg) : undefined,
+                                  border: sevStyle
+                                    ? `1px solid ${active() ? sevStyle.borderActive : sevStyle.border}`
+                                    : active()
+                                      ? "1px solid var(--border-strong-base)"
+                                      : "1px solid var(--border-weak-base)",
+                                  color: sevStyle && active() ? sevStyle.badge : undefined,
+                                  "font-weight": active() ? 600 : 400,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                {btn.label}
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                      <div style={{ flex: "1 1 160px", "min-width": "140px" }}>
+                        <ctx.ui.TextInput
+                          label="Filter security findings"
+                          placeholder="Search findings..."
+                          value={auditSearch()}
+                          onInput={setAuditSearch}
+                        />
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        "flex-direction": "column",
+                        gap: "6px",
+                        "margin-top": "8px",
+                        "max-height": "320px",
+                        overflow: "auto",
+                      }}
+                    >
+                      <Show
+                        when={filteredFindings().length > 0}
+                        fallback={<div style={{ "font-size": "12px", opacity: 0.65 }}>No matching findings.</div>}
+                      >
+                        <For each={filteredFindings()}>
+                          {(f) => {
+                            const sevStyle =
+                              AUDIT_SEVERITY_STYLES[f.severity as keyof typeof AUDIT_SEVERITY_STYLES] ??
+                              AUDIT_SEVERITY_STYLES.info;
+                            return (
+                              <div
+                                style={{
+                                  "font-size": "12px",
+                                  padding: "6px 10px",
+                                  "border-radius": "6px",
+                                  background: sevStyle.bg,
+                                  border: `1px solid ${sevStyle.border}`,
+                                  "border-left": `3px solid ${sevStyle.badge}`,
+                                }}
+                              >
+                                <strong style={{ color: sevStyle.badge }}>[{f.severity.toUpperCase()}]</strong>{" "}
+                                <strong>{f.key}</strong>: {f.message}{" "}
+                                <span style={{ opacity: 0.75 }}>
+                                  (current: {f.current} → recommended: {f.recommended})
+                                </span>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </Show>
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+            </SettingsCard>
+
+            {/* 5. Activity Log (consistent collapsible card across all 3 plugins) */}
+            <SettingsCard>
+              <div
+                style={{
+                  display: "flex",
+                  "justify-content": "space-between",
+                  "align-items": "center",
+                  gap: "12px",
+                  "flex-wrap": "wrap",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setLogsExpanded((v) => !v)}
+                  style={{
+                    display: "flex",
+                    "align-items": "center",
+                    gap: "8px",
+                    background: "transparent",
+                    border: "none",
+                    padding: 0,
+                    color: "inherit",
+                    cursor: "pointer",
+                    "text-align": "left",
+                  }}
+                >
+                  <span style={{ "font-size": "12px", opacity: 0.7 }}>{logsExpanded() ? "▾" : "▸"}</span>
+                  <Show when={ctx.ui.Icon}>
+                    <span style={{ display: "inline-flex", opacity: 0.85 }}>
+                      <ctx.ui.Icon name="console" size="normal" />
+                    </span>
+                  </Show>
+                  <span style={{ "font-weight": 600, "font-size": "14px" }}>Activity Log</span>
+                  <StatusBadge tone="neutral" label={`${logs()?.entries.length ?? 0} events`} />
+                </button>
+                <ctx.ui.Button
+                  variant="neutral"
+                  size="small"
+                  icon={logsExpanded() ? "chevron-down" : "chevron-right"}
+                  onClick={() => setLogsExpanded((v) => !v)}
+                >
+                  {logsExpanded() ? "Hide log" : "View log"}
                 </ctx.ui.Button>
               </div>
 
-              <div style={{ display: "flex", gap: "8px", "margin-top": "12px", "flex-wrap": "wrap" }}>
-                <For each={PRESETS}>
-                  {(preset) => (
-                    <ctx.ui.Button
-                      variant={cfg().preset === preset.id ? "contrast" : "neutral"}
-                      size="small"
-                      disabled={busy()}
-                      onClick={() =>
-                        void runAction(`Apply ${preset.name}`, () =>
-                          rpc().applyPreset({ preset: preset.id as PresetId }, rpcOptions()),
-                        )
+              <Show when={logsExpanded()}>
+                <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+                    <SegmentedControl
+                      ui={ctx.ui}
+                      value={logFilter()}
+                      options={[
+                        { value: "all", label: "All" },
+                        { value: "blocked", label: "Blocked", tone: "open" },
+                        { value: "redacted", label: "Redacted", tone: "caution" },
+                        { value: "allowed", label: "Allowed", tone: "safe" },
+                      ]}
+                      onChange={(next) => {
+                        setLogFilter(next);
+                        void refreshLogs(next);
+                      }}
+                    />
+                    <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                      <ctx.ui.Button
+                        variant="neutral"
+                        size="small"
+                        icon="refresh"
+                        disabled={busy()}
+                        onClick={() => void refreshLogs()}
+                      >
+                        Refresh
+                      </ctx.ui.Button>
+                      <ctx.ui.Button
+                        variant="ghost"
+                        size="small"
+                        disabled={busy() || (logs()?.entries.length ?? 0) === 0}
+                        onClick={() =>
+                          void runAction("Clear logs", async () => {
+                            await rpc().clearLogs({}, rpcOptions());
+                            return { ok: true, message: "Cleared activity log.", status: status() };
+                          })
+                        }
+                      >
+                        Clear log
+                      </ctx.ui.Button>
+                    </div>
+                  </div>
+                  <div style={{ width: "100%", "max-width": "420px" }}>
+                    <ctx.ui.TextInput
+                      label="Filter leak guard log"
+                      placeholder="Search activity log..."
+                      value={logQuery()}
+                      onInput={setLogQuery}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      "flex-direction": "column",
+                      gap: "4px",
+                      height: "220px",
+                      overflow: "auto",
+                      "font-family": monoFont(),
+                      "font-size": "11px",
+                    }}
+                  >
+                    <Show
+                      when={filteredLogEntries().length > 0}
+                      fallback={
+                        <div style={{ opacity: 0.65, padding: "4px 0" }}>
+                          {logQuery().trim()
+                            ? `No log entries match "${logQuery().trim()}".`
+                            : "No recorded events yet."}
+                        </div>
                       }
                     >
-                      {preset.name}
-                    </ctx.ui.Button>
-                  )}
-                </For>
-              </div>
-            </div>
+                      <For each={filteredLogEntries()}>
+                        {(entry) => {
+                          const outStyle = ACTIVITY_OUTCOME_STYLES[entry.outcome] ?? ACTIVITY_OUTCOME_STYLES.warning;
+                          return (
+                            <div
+                              style={{
+                                padding: "5px 8px",
+                                "border-radius": "6px",
+                                background: outStyle.bg,
+                                border: `1px solid ${outStyle.border}`,
+                                "border-left": `3px solid ${outStyle.badge}`,
+                              }}
+                            >
+                              <span style={{ opacity: 0.7 }}>{formatLogTimestamp(entry.ts)}</span>{" "}
+                              <strong style={{ color: outStyle.badge }}>[{entry.outcome}]</strong>{" "}
+                              <span>{entry.category}: {entry.target} — {entry.reason}</span>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </Show>
+                  </div>
+                </div>
+              </Show>
+            </SettingsCard>
 
-            {/* Interface */}
-            <ctx.ui.SettingsSection title="Interface">
-              <ctx.ui.SettingsRow
+            {/* 6. Display & Controls (identical across all 3 plugins) */}
+            <SettingsCard>
+              <CardHeader
+                ui={ctx.ui}
+                icon="appearance"
+                title="Display & Controls"
+                description="Choose where quick shortcuts appear in OpenCode and open the raw configuration file."
+              />
+
+              <SettingRow
+                ui={ctx.ui}
                 id="show-bubble"
                 title="Show prompt bubble"
-                description="Show the Leak Guard bubble above the prompt input with protection status and quick actions."
+                description="Show the Leak Guard status bubble above the prompt box for quick status and actions."
+                divided
               >
                 <ctx.ui.Switch
                   label="Show prompt bubble"
@@ -536,11 +1820,14 @@ export default Plugin.define({
                     )
                   }
                 />
-              </ctx.ui.SettingsRow>
-              <ctx.ui.SettingsRow
+              </SettingRow>
+
+              <SettingRow
+                ui={ctx.ui}
                 id="show-header-button"
                 title="Show header toggle button"
-                description="Show the Leak Guard toggle button in the window header to enable or pause Leak Guard."
+                description="Show the Leak Guard button in the window header to quickly enable or pause protection."
+                divided
               >
                 <ctx.ui.Switch
                   label="Show header toggle button"
@@ -556,163 +1843,168 @@ export default Plugin.define({
                     )
                   }
                 />
-              </ctx.ui.SettingsRow>
-            </ctx.ui.SettingsSection>
+              </SettingRow>
 
-            {/* Companion Sandboxes */}
-            <Show when={companions().length > 0}>
-              <div
-                style={{
-                  border:
-                    missingCompanions().length > 0
-                      ? "1px solid rgba(194, 138, 43, 0.45)"
-                      : "1px solid var(--border-weak-base)",
-                  background:
-                    missingCompanions().length > 0
-                      ? "rgba(194, 138, 43, 0.06)"
-                      : "transparent",
-                  "border-radius": "10px",
-                  padding: "14px",
-                  display: "flex",
-                  "flex-direction": "column",
-                  gap: "10px",
-                }}
+              <SettingRow
+                ui={ctx.ui}
+                title="Configuration file"
+                description={s().configPath || "~/.config/opencode/leak-guard.json"}
+                descriptionFont={monoFont()}
+                divided
               >
-                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "12px", "flex-wrap": "wrap" }}>
-                  <div>
-                    <div style={{ "font-weight": 600, "font-size": "14px" }}>
-                      Companion Sandbox Plugins
-                    </div>
-                    <div style={{ "font-size": "12px", opacity: 0.85, "margin-top": "2px" }}>
-                      <Show
-                        when={missingCompanions().length > 0}
-                        fallback="Both companion sandbox plugins are installed alongside Leak Guard."
+                <ctx.ui.Button
+                  variant="neutral"
+                  size="small"
+                  icon="open-file"
+                  disabled={!s().configPath}
+                  onClick={() => void openConfigFile()}
+                >
+                  Open leak-guard.json
+                </ctx.ui.Button>
+              </SettingRow>
+            </SettingsCard>
+
+            {/* 7. OpenCode Security Suite (identical across all 3 plugins) */}
+            <Show when={companions().length > 0}>
+              <SettingsCard
+                border={
+                  missingCompanions().length > 0
+                    ? `1px solid rgba(${PALETTE.caution.rgb}, 0.45)`
+                    : undefined
+                }
+                background={
+                  missingCompanions().length > 0
+                    ? `rgba(${PALETTE.caution.rgb}, 0.05)`
+                    : undefined
+                }
+              >
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="shield"
+                  title="OpenCode Security Suite"
+                  badge={
+                    missingCompanions().length === 0
+                      ? { label: `Complete (${suiteTotal()}/${suiteTotal()})`, tone: "safe", dot: true }
+                      : { label: `${suiteTotal() - missingCompanions().length}/${suiteTotal()} installed`, tone: "caution" }
+                  }
+                  description={
+                    missingCompanions().length > 0
+                      ? "Leak Guard stops network and secret leaks. Add the companion plugins below to also protect your files, terminal commands, and MCP servers."
+                      : `All ${suiteTotal()} security plugins are installed and working together.`
+                  }
+                  actions={
+                    <>
+                      <ctx.ui.Button
+                        variant="neutral"
+                        size="small"
+                        disabled={busy()}
+                        onClick={() =>
+                          void runAction("Check for plugin updates", async () => {
+                            const next = (await rpc().checkUpdates({}, rpcOptions())) as LeakGuardStatusPayload;
+                            const count = getOutdatedPlugins(next).length;
+                            return {
+                              ok: true,
+                              message:
+                                count > 0
+                                  ? `${count} plugin update(s) available.`
+                                  : "All installed security plugins are up to date.",
+                              status: next,
+                            };
+                          })
+                        }
                       >
-                        <strong>Strongly recommended:</strong> Leak Guard stops network and secret leaks, but it does not restrict what files, shell commands, or MCP tools the agent can run. Install these companion sandboxes to gain real control over what the agent can and cannot do.
+                        Check Updates
+                      </ctx.ui.Button>
+                      <Show when={status().selfUpdate?.updateAvailable}>
+                        <ctx.ui.Button
+                          variant="contrast"
+                          size="small"
+                          disabled={busy()}
+                          onClick={() =>
+                            void runAction("Update opencode-leak-guard", () =>
+                              rpc().updatePlugin({ id: "opencode-leak-guard" }, rpcOptions()),
+                            )
+                          }
+                        >
+                          Update Leak Guard (v{status().selfUpdate?.latestVersion})
+                        </ctx.ui.Button>
                       </Show>
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
-                    <ctx.ui.Button
-                      variant="neutral"
-                      size="small"
-                      disabled={busy()}
-                      onClick={() =>
-                        void runAction("Check for plugin updates", async () => {
-                          const next = (await rpc().checkUpdates({}, rpcOptions())) as LeakGuardStatusPayload;
-                          const count = getOutdatedPlugins(next).length;
-                          return {
-                            ok: true,
-                            message:
-                              count > 0
-                                ? `${count} plugin update(s) available.`
-                                : "All installed security plugins are up to date.",
-                            status: next,
-                          };
-                        })
-                      }
-                    >
-                      Check Updates
-                    </ctx.ui.Button>
-                    <Show when={status().selfUpdate?.updateAvailable}>
-                      <ctx.ui.Button
-                        variant="contrast"
-                        size="small"
-                        disabled={busy()}
-                        onClick={() =>
-                          void runAction("Update opencode-leak-guard", () =>
-                            rpc().updatePlugin({ id: "opencode-leak-guard" }, rpcOptions()),
-                          )
-                        }
-                      >
-                        Update Leak Guard (v{status().selfUpdate?.latestVersion})
-                      </ctx.ui.Button>
-                    </Show>
-                    <Show when={outdatedPlugins().length > 1}>
-                      <ctx.ui.Button
-                        variant="contrast"
-                        size="small"
-                        disabled={busy()}
-                        onClick={() =>
-                          void runAction("Update all security plugins", () =>
-                            rpc().updatePlugin({ id: "all" }, rpcOptions()),
-                          )
-                        }
-                      >
-                        Update All
-                      </ctx.ui.Button>
-                    </Show>
-                    <Show when={missingCompanions().length > 1}>
-                      <ctx.ui.Button
-                        variant="contrast"
-                        size="small"
-                        disabled={busy()}
-                        onClick={() =>
-                          void runAction("Install companion sandboxes", () =>
-                            rpc().installCompanion({ id: "all" }, rpcOptions()),
-                          )
-                        }
-                      >
-                        Install Both
-                      </ctx.ui.Button>
-                    </Show>
-                  </div>
-                </div>
+                      <Show when={outdatedPlugins().length > 1}>
+                        <ctx.ui.Button
+                          variant="contrast"
+                          size="small"
+                          disabled={busy()}
+                          onClick={() =>
+                            void runAction("Update all security plugins", () =>
+                              rpc().updatePlugin({ id: "all" }, rpcOptions()),
+                            )
+                          }
+                        >
+                          Update All
+                        </ctx.ui.Button>
+                      </Show>
+                      <Show when={missingCompanions().length > 1}>
+                        <ctx.ui.Button
+                          variant="contrast"
+                          size="small"
+                          disabled={busy()}
+                          onClick={() =>
+                            void runAction("Install companion sandboxes", () =>
+                              rpc().installCompanion({ id: "all" }, rpcOptions()),
+                            )
+                          }
+                        >
+                          Install Both
+                        </ctx.ui.Button>
+                      </Show>
+                    </>
+                  }
+                />
 
                 <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
                   <For each={companions()}>
                     {(comp) => {
-                      const badge = () =>
+                      const badge = (): { label: string; tone: BadgeTone } =>
                         comp.failedError
-                          ? { label: "Failed", color: "#d0605e", bg: "rgba(185, 74, 72, 0.14)", border: "rgba(185, 74, 72, 0.35)" }
+                          ? { label: "Failed", tone: "danger" }
                           : comp.pendingRestart
-                            ? { label: "Restart OpenCode", color: "#c28a2b", bg: "rgba(194, 138, 43, 0.14)", border: "rgba(194, 138, 43, 0.35)" }
+                            ? { label: "Restart OpenCode", tone: "caution" }
                             : comp.installed
-                              ? { label: "Installed", color: "#3f8f5b", bg: "rgba(63, 143, 91, 0.14)", border: "rgba(63, 143, 91, 0.35)" }
-                              : { label: "Not installed", color: "#c28a2b", bg: "rgba(194, 138, 43, 0.14)", border: "rgba(194, 138, 43, 0.35)" };
+                              ? { label: "Installed", tone: "safe" }
+                              : { label: "Not installed", tone: "caution" };
 
                       return (
                         <div
                           style={{
+                            ...ITEM_CARD_STYLE,
                             display: "flex",
                             "justify-content": "space-between",
                             "align-items": "center",
                             gap: "12px",
-                            padding: "10px",
-                            "border-radius": "8px",
-                            border: "1px solid var(--border-weak-base)",
-                            background: "var(--surface-base)",
                             "flex-wrap": "wrap",
                           }}
                         >
                           <div style={{ flex: "1 1 260px" }}>
                             <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
                               <strong style={{ "font-size": "13px" }}>{comp.title}</strong>
-                              <span
-                                style={{
-                                  "font-size": "11px",
-                                  padding: "2px 7px",
-                                  "border-radius": "999px",
-                                  color: badge().color,
-                                  background: badge().bg,
-                                  border: `1px solid ${badge().border}`,
-                                  "font-weight": 600,
-                                }}
-                              >
-                                {badge().label}
-                              </span>
+                              <StatusBadge tone={badge().tone} label={badge().label} dot />
+                              <Show when={comp.installedVersion}>
+                                <span style={{ "font-size": "11px", opacity: 0.6 }}>
+                                  v{comp.installedVersion}
+                                </span>
+                              </Show>
                             </div>
-                            <div style={{ "font-size": "12px", opacity: 0.8, "margin-top": "3px" }}>
+                            <div style={{ "font-size": "12px", opacity: 0.78, "margin-top": "3px", "line-height": "1.4" }}>
                               {comp.installed ? comp.summary : comp.recommendation}
                             </div>
                             <Show when={comp.failedError}>
-                              <div style={{ "font-size": "11px", color: "#d0605e", "margin-top": "3px" }}>
+                              <div style={{ "font-size": "11px", color: PALETTE.danger.color, "margin-top": "3px" }}>
                                 {comp.failedError}
                               </div>
                             </Show>
                           </div>
 
-                          <div style={{ display: "flex", gap: "6px", "align-items": "center" }}>
+                          <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
                             <Show when={comp.updateAvailable && comp.latestVersion}>
                               <ctx.ui.Button
                                 variant="contrast"
@@ -763,398 +2055,10 @@ export default Plugin.define({
                     }}
                   </For>
                 </div>
-              </div>
+              </SettingsCard>
             </Show>
 
-            {/* Policy Controls */}
-            <div style={{ border: "1px solid var(--border-weak-base)", "border-radius": "10px", padding: "14px", display: "flex", "flex-direction": "column", gap: "10px" }}>
-              <div style={{ "font-weight": 600, "font-size": "14px" }}>Channel Policies</div>
-
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "font-size": "13px", gap: "12px", "flex-wrap": "wrap" }}>
-                <span>WebSearch / CodeSearch</span>
-                <SegmentedControl
-                  value={cfg().websearch.mode}
-                  disabled={busy()}
-                  options={[
-                    { value: "block", label: "Block", tone: "safe" },
-                    { value: "prompt", label: "Prompt", tone: "caution" },
-                    { value: "allow", label: "Allow", tone: "open" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.websearch.mode = v; }, "Update websearch mode")}
-                />
-              </div>
-
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "font-size": "13px", gap: "12px", "flex-wrap": "wrap" }}>
-                <span>WebFetch Redirect Guard</span>
-                <SegmentedControl
-                  value={cfg().webfetch.mode}
-                  disabled={busy()}
-                  options={[
-                    { value: "redirect-guard", label: "Redirect Guard", tone: "safe" },
-                    { value: "block", label: "Block", tone: "safe" },
-                    { value: "allow", label: "Allow", tone: "open" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.webfetch.mode = v; }, "Update webfetch mode")}
-                />
-              </div>
-
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "font-size": "13px", gap: "12px", "flex-wrap": "wrap" }}>
-                <span>Remote Git References</span>
-                <SegmentedControl
-                  value={cfg().references.mode}
-                  disabled={busy()}
-                  options={[
-                    { value: "block-remote", label: "Block Remote", tone: "safe" },
-                    { value: "allowlist", label: "Allowlist", tone: "caution" },
-                    { value: "allow", label: "Allow", tone: "open" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.references.mode = v; }, "Update references mode")}
-                />
-              </div>
-
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "font-size": "13px", gap: "12px", "flex-wrap": "wrap" }}>
-                <span>Integrations</span>
-                <SegmentedControl
-                  value={cfg().integrations.mode}
-                  disabled={busy()}
-                  options={[
-                    { value: "block", label: "Block", tone: "safe" },
-                    { value: "allowlist", label: "Allowlist", tone: "caution" },
-                    { value: "allow", label: "Allow", tone: "open" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.integrations.mode = v; }, "Update integrations mode")}
-                />
-              </div>
-
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "font-size": "13px", gap: "12px", "flex-wrap": "wrap" }}>
-                <span>Push Notifications</span>
-                <SegmentedControl
-                  value={cfg().push.mode}
-                  disabled={busy()}
-                  options={[
-                    { value: "block", label: "Block", tone: "safe" },
-                    { value: "redact", label: "Redact Secrets", tone: "caution" },
-                    { value: "allow", label: "Allow", tone: "open" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.push.mode = v; }, "Update push mode")}
-                />
-              </div>
-
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "font-size": "13px", gap: "12px", "flex-wrap": "wrap" }}>
-                <span>LLM Outbound Secret Scan</span>
-                <SegmentedControl
-                  value={cfg().llmGuard.secretScan}
-                  disabled={busy()}
-                  options={[
-                    { value: "block", label: "Block", tone: "safe" },
-                    { value: "redact", label: "Redact", tone: "caution" },
-                    { value: "off", label: "Off", tone: "open" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.llmGuard.secretScan = v; }, "Update secret scan")}
-                />
-              </div>
-
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "font-size": "13px", gap: "12px", "flex-wrap": "wrap" }}>
-                <span>Local-Only LLM Endpoints</span>
-                <SegmentedControl
-                  value={cfg().llmGuard.localOnly ? "on" : "off"}
-                  disabled={busy()}
-                  options={[
-                    { value: "on", label: "On", tone: "safe" },
-                    { value: "off", label: "Off", tone: "neutral" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.llmGuard.localOnly = v === "on"; }, "Toggle localOnly")}
-                />
-              </div>
-
-              <Show when={cfg().llmGuard.localOnly}>
-                <PolicyListEditorView
-                  ui={ctx.ui}
-                  monoFont={ctx.appearance.font("mono")}
-                  busy={busy}
-                  title="Allowed LLM Endpoints"
-                  description="Specific URLs (with optional port) permitted even when Local-Only LLM Endpoints is enabled."
-                  placeholder="e.g. https://nas.local:8080 or https://10.0.0.200"
-                  emptyText="No allowed LLM endpoints configured"
-                  items={() => cfg().llmGuard.allowedBaseUrls}
-                  onSave={(entries) => {
-                    const invalid = entries.find((entry) => !isValidLlmEndpointUrl(entry));
-                    if (invalid) {
-                      ctx.toast.show({
-                        title: "Leak Guard",
-                        description: `Invalid endpoint URL "${invalid}" (must include http://, https://, ws://, or wss://)`,
-                        variant: "error",
-                        duration: 4000,
-                      });
-                      return false;
-                    }
-                    return updateField(
-                      (d) => {
-                        d.llmGuard.allowedBaseUrls = entries;
-                      },
-                      "Update allowed LLM endpoints",
-                    );
-                  }}
-                />
-              </Show>
-
-              <label style={{ display: "flex", "flex-direction": "column", gap: "4px", "font-size": "12px" }}>
-                <span>WebFetch Denied Domains (comma-separated)</span>
-                <input
-                  type="text"
-                  value={deniedDomainsDraft() ?? formatListInput(cfg().webfetch.deniedDomains)}
-                  onFocus={() => setDeniedDomainsDraft(formatListInput(cfg().webfetch.deniedDomains))}
-                  onInput={(e) => setDeniedDomainsDraft(e.currentTarget.value)}
-                  onBlur={(e) => {
-                    const nextDomains = parseListInput(e.currentTarget.value);
-                    setDeniedDomainsDraft(null);
-                    void updateField((d) => {
-                      d.webfetch.deniedDomains = nextDomains;
-                    }, "Update denied domains");
-                  }}
-                  placeholder="e.g. pastebin.com, *.ngrok.io"
-                />
-              </label>
-            </div>
-
-            {/* Settings hardening audit */}
-            <div style={{ border: "1px solid var(--border-weak-base)", "border-radius": "10px", padding: "14px" }}>
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "12px" }}>
-                <button
-                  type="button"
-                  onClick={() => setAuditExpanded((v) => !v)}
-                  style={{
-                    display: "flex",
-                    "align-items": "center",
-                    gap: "8px",
-                    background: "transparent",
-                    border: "none",
-                    padding: 0,
-                    color: "inherit",
-                    "text-align": "left",
-                    cursor: "pointer",
-                  }}
-                >
-                  <span style={{ "font-size": "12px", opacity: 0.75 }}>{auditExpanded() ? "▾" : "▸"}</span>
-                  <div>
-                    <div style={{ "font-weight": 600, "font-size": "14px" }}>
-                      Settings hardening audit ({audit().highCount} high, {audit().mediumCount} medium)
-                    </div>
-                    <div style={{ "font-size": "12px", opacity: 0.75 }}>{audit().globalConfigPath}</div>
-                  </div>
-                </button>
-                <ctx.ui.Button
-                  variant="neutral"
-                  disabled={busy()}
-                  onClick={() =>
-                    void runAction("Harden opencode.json", () =>
-                      rpc().applyHardening({}, rpcOptions()),
-                    )
-                  }
-                >
-                  Apply Hardened Config
-                </ctx.ui.Button>
-              </div>
-
-              <Show when={auditExpanded()}>
-                <Show
-                  when={audit().findings.length > 0}
-                  fallback={
-                    <div style={{ "margin-top": "10px", "font-size": "12px", color: "#3f8f5b" }}>
-                      No opencode.json hardening issues found.
-                    </div>
-                  }
-                >
-                  <div style={{ display: "flex", gap: "8px", "margin-top": "10px", "align-items": "center", "flex-wrap": "wrap" }}>
-                    <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
-                      <For
-                        each={[
-                          { id: "all", label: `All (${audit().findings.length})` },
-                          { id: "high", label: `High (${audit().highCount})` },
-                          { id: "medium", label: `Medium (${audit().mediumCount})` },
-                          { id: "info", label: `Info (${audit().infoCount})` },
-                        ] as const}
-                      >
-                        {(btn) => {
-                          const active = () => auditSeverityFilter() === btn.id;
-                          const sevStyle = btn.id === "all" ? undefined : AUDIT_SEVERITY_STYLES[btn.id];
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => setAuditSeverityFilter(btn.id)}
-                              style={{
-                                padding: "4px 8px",
-                                "border-radius": "6px",
-                                "font-size": "12px",
-                                background: sevStyle ? (active() ? sevStyle.bgActive : sevStyle.bg) : undefined,
-                                border: sevStyle
-                                  ? `1px solid ${active() ? sevStyle.borderActive : sevStyle.border}`
-                                  : active()
-                                    ? "1px solid var(--border-strong-base)"
-                                    : "1px solid var(--border-weak-base)",
-                                color: sevStyle && active() ? sevStyle.badge : undefined,
-                                "font-weight": active() ? 600 : 400,
-                                cursor: "pointer",
-                              }}
-                            >
-                              {btn.label}
-                            </button>
-                          );
-                        }}
-                      </For>
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Filter findings..."
-                      value={auditSearch()}
-                      onInput={(e) => setAuditSearch(e.currentTarget.value)}
-                      style={{
-                        flex: "1 1 160px",
-                        "min-width": "140px",
-                        padding: "4px 8px",
-                        "border-radius": "6px",
-                        border: "1px solid var(--border-weak-base)",
-                        "font-size": "12px",
-                      }}
-                    />
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      "flex-direction": "column",
-                      gap: "6px",
-                      "margin-top": "8px",
-                      height: "360px",
-                      overflow: "auto",
-                    }}
-                  >
-                    <Show
-                      when={filteredFindings().length > 0}
-                      fallback={<div style={{ "font-size": "12px", opacity: 0.65 }}>No matching findings.</div>}
-                    >
-                      <For each={filteredFindings()}>
-                        {(f) => {
-                          const sevStyle = AUDIT_SEVERITY_STYLES[f.severity as keyof typeof AUDIT_SEVERITY_STYLES] ?? AUDIT_SEVERITY_STYLES.info;
-                          return (
-                            <div
-                              style={{
-                                "font-size": "12px",
-                                padding: "6px 8px",
-                                "border-radius": "6px",
-                                background: sevStyle.bg,
-                                border: `1px solid ${sevStyle.border}`,
-                                "border-left": `3px solid ${sevStyle.badge}`,
-                              }}
-                            >
-                              <strong style={{ color: sevStyle.badge }}>[{f.severity.toUpperCase()}]</strong>{" "}
-                              <strong>{f.key}</strong>: {f.message}{" "}
-                              <span style={{ opacity: 0.75 }}>(current: {f.current} → recommended: {f.recommended})</span>
-                            </div>
-                          );
-                        }}
-                      </For>
-                    </Show>
-                  </div>
-                </Show>
-              </Show>
-            </div>
-
-            {/* Activity Log */}
-            <div style={{ border: "1px solid var(--border-weak-base)", "border-radius": "10px", padding: "14px" }}>
-              <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
-                <button
-                  type="button"
-                  onClick={() => setLogsExpanded((v) => !v)}
-                  style={{
-                    display: "flex",
-                    "align-items": "center",
-                    gap: "8px",
-                    background: "transparent",
-                    border: "none",
-                    padding: 0,
-                    color: "inherit",
-                    "font-weight": 600,
-                    "font-size": "14px",
-                    cursor: "pointer",
-                  }}
-                >
-                  <span style={{ "font-size": "12px", opacity: 0.75 }}>{logsExpanded() ? "▾" : "▸"}</span>
-                  <span>Activity Log ({logs()?.entries.length ?? 0})</span>
-                </button>
-                <Show when={logsExpanded()}>
-                  <div style={{ display: "flex", gap: "8px", "align-items": "center", "flex-wrap": "wrap" }}>
-                    <SegmentedControl
-                      value={logFilter()}
-                      options={[
-                        { value: "all", label: "All" },
-                        { value: "blocked", label: "Blocked", tone: "open" },
-                        { value: "redacted", label: "Redacted", tone: "caution" },
-                        { value: "allowed", label: "Allowed", tone: "safe" },
-                      ]}
-                      onChange={(next) => {
-                        setLogFilter(next);
-                        void refreshLogs(next);
-                      }}
-                    />
-                    <ctx.ui.Button
-                      variant="neutral"
-                      size="small"
-                      disabled={busy()}
-                      onClick={() =>
-                        void runAction("Clear logs", async () => {
-                          await rpc().clearLogs({}, rpcOptions());
-                          return { ok: true, message: "Cleared activity log.", status: status() };
-                        })
-                      }
-                    >
-                      Clear
-                    </ctx.ui.Button>
-                  </div>
-                </Show>
-              </div>
-              <Show when={logsExpanded()}>
-                <div
-                  style={{
-                    display: "flex",
-                    "flex-direction": "column",
-                    gap: "4px",
-                    "margin-top": "8px",
-                    height: "220px",
-                    overflow: "auto",
-                    "font-family": "monospace",
-                    "font-size": "11px",
-                  }}
-                >
-                  <Show
-                    when={(logs()?.entries.length ?? 0) > 0}
-                    fallback={<div style={{ opacity: 0.65 }}>No recorded events yet.</div>}
-                  >
-                    <For each={logs()?.entries ?? []}>
-                      {(entry) => {
-                        const outStyle = ACTIVITY_OUTCOME_STYLES[entry.outcome] ?? ACTIVITY_OUTCOME_STYLES.warning;
-                        return (
-                          <div
-                            style={{
-                              padding: "4px 8px",
-                              "border-radius": "6px",
-                              background: outStyle.bg,
-                              border: `1px solid ${outStyle.border}`,
-                              "border-left": `3px solid ${outStyle.badge}`,
-                            }}
-                          >
-                            <span style={{ opacity: 0.7 }}>{entry.ts}</span>{" "}
-                            <strong style={{ color: outStyle.badge }}>[{entry.outcome}]</strong>{" "}
-                            <span>{entry.category}: {entry.target} — {entry.reason}</span>
-                          </div>
-                        );
-                      }}
-                    </For>
-                  </Show>
-                </div>
-              </Show>
-            </div>
-
-            {/* Links */}
+            {/* 8. Links */}
             <ctx.ui.SettingsSection title="Links">
               <For each={LEAK_GUARD_LINKS}>
                 {(link) => (
@@ -1177,15 +2081,12 @@ export default Plugin.define({
 
     ctx.add(ComposerPill, {
       id: "leak-guard",
-      show: (input) => {
+      show: (_input) => {
         const s = status();
         if (!s.config.showBubble) return undefined;
 
-        const tone: ComposerPillTone = !s.enabled
-          ? "danger"
-          : s.audit.highCount > 0
-            ? "warning"
-            : "success";
+        const protection = getProtectionState(s);
+        const tone = protection.pillTone;
 
         const missingCompanions = (s.companions ?? []).filter((c) => !c.installed);
         const rows: ComposerPillRow[] = [
@@ -1235,13 +2136,8 @@ export default Plugin.define({
         ];
 
         return {
-          id: "leak-guard",
-          label: s.enabled
-            ? s.audit.highCount > 0
-              ? `Leak Guard (${s.audit.highCount} audit)`
-              : "Leak Guard"
-            : "Leak Guard (off)",
-          icon: "shield",
+          label: protection.pillLabel,
+          icon: "shield" as const,
           tone,
           rows,
         };
@@ -1252,11 +2148,7 @@ export default Plugin.define({
       const s = status();
       if (!s.config.showHeaderButton) return undefined;
 
-      const label = !s.enabled
-        ? "Leak Guard off"
-        : s.audit.highCount > 0
-          ? `Leak Guard warnings (${s.audit.highCount})`
-          : "Leak Guard active";
+      const label = getProtectionState(s).titlebarLabel;
 
       return {
         id: "leak-guard",

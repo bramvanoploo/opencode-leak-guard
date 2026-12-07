@@ -61,7 +61,7 @@
 }
 ```
 
-`showBubble` and `showHeaderButton` control the desktop UI: the prompt bubble above the input and the toggle button in the window header. Both can also be flipped under **Settings → Leak Guard → Interface** in OpenCode Desktop.
+`showBubble` and `showHeaderButton` control the desktop UI: the prompt bubble above the input and the toggle button in the window header. Both can also be flipped under **Settings → Leak Guard → Display & Controls** in OpenCode Desktop.
 
 ## Project Containment Rules
 
