@@ -3,7 +3,14 @@ import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
 import type { Registration } from "@opencode/plugin/promise/registration";
 
 import { appendAuditLog, clearAuditLogs, formatAuditLogEntry, readAuditLogs } from "./audit-log.js";
-import { applyPresetToConfig, saveLeakGuardConfig, type LeakGuardConfig } from "./config.js";
+import {
+  applyPresetToConfig,
+  LOCAL_SERVICE_INTEGRATIONS,
+  saveLeakGuardConfig,
+  type LeakGuardConfig,
+} from "./config.js";
+
+const LOCAL_SERVICE_INTEGRATION_SET = new Set<string>(LOCAL_SERVICE_INTEGRATIONS);
 import { applyHardenedOpenCodeConfig, auditOpenCodeConfigs } from "./opencode-audit.js";
 import { redactSecrets, scanTextForSecrets } from "./secrets.js";
 import { guardedFetchDetailed, normalizeHost, validateUrlTarget } from "./webfetch-guard.js";
@@ -268,6 +275,9 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
       const allowed = new Set(cfg.integrations.allowedIds);
       for (const integration of editor.list()) {
         if (cfg.integrations.mode === "allowlist" && allowed.has(integration.id)) continue;
+        if (cfg.llmGuard.localOnly && LOCAL_SERVICE_INTEGRATION_SET.has(integration.id.toLowerCase())) {
+          continue;
+        }
         editor.remove(integration.id);
         appendAuditLog(rt.getAuditLogPath(), {
           category: "integration",

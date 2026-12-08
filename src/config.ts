@@ -84,6 +84,15 @@ export interface ConfigPaths {
 
 export const DEFAULT_BLOCKED_SEARCH_TOOLS = ["websearch", "codesearch"] as const;
 
+export const LOCAL_SERVICE_INTEGRATIONS = [
+  "ollama",
+  "lmstudio",
+  "llamacpp",
+  "local",
+  "vllm",
+  "localai",
+] as const;
+
 export const PRESETS: readonly PresetDefinition[] = [
   {
     id: "balanced",
