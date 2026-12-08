@@ -1142,3 +1142,79 @@ test("registerLeakGuardHooks guards aisdk.hook('language') doGenerate and doStre
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("integration.transform allows local service integrations when localOnly is enabled", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-local-int-"));
+  const auditLogPath = join(root, "audit.jsonl");
+
+  try {
+    const cfg = createDefaultConfig();
+    cfg.integrations = { mode: "block", allowedIds: [] };
+    cfg.llmGuard.localOnly = true;
+
+    let transformFn: ((editor: { list: () => Array<{ id: string }>; remove: (id: string) => void }) => void) | undefined;
+
+    const mockCtx = {
+      websearch: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {} },
+      reference: { transform: async () => {} },
+      integration: {
+        transform: async (fn: NonNullable<typeof transformFn>) => {
+          transformFn = fn;
+        },
+      },
+      skill: { transform: async () => {} },
+      provider: { transform: async () => {} },
+      experimental: { push: { hook: async () => {} } },
+      session: { hook: async () => {} },
+      command: { transform: async () => {} },
+      aisdk: { hook: async () => {} },
+      permission: { assert: async () => {} },
+    } as unknown as Parameters<typeof registerLeakGuardHooks>[0];
+
+    await registerLeakGuardHooks(mockCtx, {
+      getConfig: () => cfg,
+      setConfig: async () => {},
+      getAuditLogPath: () => auditLogPath,
+      getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+      getOpenCodeProjectPath: () => join(root, "proj.json"),
+      getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      reloadAll: async () => {},
+      notify: async () => {},
+    });
+
+    assert.ok(transformFn);
+
+    const runTransform = (ids: string[]) => {
+      const removed: string[] = [];
+      transformFn!({
+        list: () => ids.map((id) => ({ id })),
+        remove: (id: string) => removed.push(id),
+      });
+      return removed;
+    };
+
+    // localOnly + integrations.mode="block": local services stay, external integrations are removed.
+    assert.deepEqual(
+      runTransform(["ollama", "lmstudio", "llamacpp", "local", "vllm", "localai", "Ollama", "github", "slack"]),
+      ["github", "slack"],
+    );
+
+    // localOnly + integrations.mode="allowlist": both local services and allowlisted IDs stay.
+    cfg.integrations = { mode: "allowlist", allowedIds: ["trusted-int"] };
+    assert.deepEqual(
+      runTransform(["ollama", "trusted-int", "github"]),
+      ["github"],
+    );
+
+    // localOnly=false + integrations.mode="block": ollama is blocked as an integration again.
+    cfg.llmGuard.localOnly = false;
+    cfg.integrations = { mode: "block", allowedIds: [] };
+    assert.deepEqual(
+      runTransform(["ollama", "github"]),
+      ["ollama", "github"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

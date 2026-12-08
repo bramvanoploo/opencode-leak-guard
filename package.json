@@ -1,6 +1,6 @@
 {
   "name": "@bramvanoploo/opencode-leak-guard",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Egress and data-leak prevention plugin for OpenCode Desktop and TUI (websearch, webfetch redirects, remote references, integrations, push notifications, LLM secret scanning, and opencode.json hardening)",
   "homepage": "https://github.com/bramvanoploo/opencode-leak-guard#readme",
   "repository": {

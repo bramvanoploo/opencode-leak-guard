@@ -10,7 +10,7 @@
 | Preset | Summary |
 | :--- | :--- |
 | `balanced` *(default)* | Blocks `websearch`/`codesearch`, remote `references`, `integrations`, and `push`; guards `webfetch` redirects & private IPs; blocks secrets in outbound LLM payloads. |
-| `lockdown` | Blocks `websearch`, `webfetch`, remote `references`, `integrations`, non-allowlisted `skills`, and `push`; restricts LLM requests to `localOnly` endpoints (`localhost`, the `127.0.0.0/8` loopback range, `::1`). |
+| `lockdown` | Blocks `websearch`, `webfetch`, remote `references`, external `integrations`, non-allowlisted `skills`, and `push`; restricts LLM requests to `localOnly` endpoints (`localhost`, the `127.0.0.0/8` loopback range, `::1`) while allowing local AI service integrations (`ollama`, `lmstudio`, `llamacpp`, `local`, `vllm`, `localai`). |
 | `audit-only` | Disables runtime blocking; keeps `opencode.json` auditing and status reporting active. |
 
 ## Example `leak-guard.json`
