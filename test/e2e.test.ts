@@ -627,3 +627,82 @@ test("E2E: config-less updateConfig is rejected; project saves refuse when loadP
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("E2E: two plugin instances in different project dirs isolate their project configs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-multi-"));
+  const dirA = join(root, "project-a");
+  const dirB = join(root, "project-b");
+
+  try {
+    // Instance A runs in project-a and seeds the shared global config.
+    const mockA = createMockPluginContext(root, dirA);
+    const pluginA = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanupA = await (pluginA as unknown as { setup: (c: unknown) => Promise<() => Promise<void>> }).setup(
+      mockA.ctx,
+    );
+    const rpcA = mockA.getRpc();
+
+    const seeded = (await rpcA.updateConfig({
+      config: { webfetch: { deniedDomains: ["seed.example"] } },
+    })) as LeakGuardActionResult;
+    assert.equal(seeded.ok, true);
+
+    // Instance B runs in project-b and sees the seeded global config.
+    const mockB = createMockPluginContext(root, dirB);
+    const pluginB = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanupB = await (pluginB as unknown as { setup: (c: unknown) => Promise<() => Promise<void>> }).setup(
+      mockB.ctx,
+    );
+    const rpcB = mockB.getRpc();
+
+    // Each instance tightens its own project only.
+    const stA = (await rpcA.status({})) as LeakGuardStatusPayload;
+    const savedA = (await rpcA.updateConfig({
+      config: {
+        ...stA.config,
+        webfetch: { ...stA.config.webfetch, deniedDomains: [...stA.config.webfetch.deniedDomains, "a.example"] },
+      },
+      scope: "project",
+    })) as LeakGuardActionResult;
+    assert.equal(savedA.ok, true);
+
+    const stB = (await rpcB.status({})) as LeakGuardStatusPayload;
+    const savedB = (await rpcB.updateConfig({
+      config: {
+        ...stB.config,
+        webfetch: { ...stB.config.webfetch, deniedDomains: [...stB.config.webfetch.deniedDomains, "b.example"] },
+      },
+      scope: "project",
+    })) as LeakGuardActionResult;
+    assert.equal(savedB.ok, true);
+
+    // Each project file holds only its own override and never the other's.
+    const projAPath = join(dirA, ".opencode", "leak-guard.json");
+    const projBPath = join(dirB, ".opencode", "leak-guard.json");
+    assert.equal(existsSync(projAPath), true);
+    assert.equal(existsSync(projBPath), true);
+    const projA = JSON.parse(readFileSync(projAPath, "utf8")) as { webfetch?: { deniedDomains?: string[] } };
+    const projB = JSON.parse(readFileSync(projBPath, "utf8")) as { webfetch?: { deniedDomains?: string[] } };
+    assert.deepEqual(projA.webfetch?.deniedDomains, ["a.example"]);
+    assert.deepEqual(projB.webfetch?.deniedDomains, ["b.example"]);
+
+    // The merged views stay isolated: neither project sees the other's domain.
+    const statusA = (await rpcA.status({})) as LeakGuardStatusPayload;
+    const statusB = (await rpcB.status({})) as LeakGuardStatusPayload;
+    assert.ok(statusA.config.webfetch.deniedDomains.includes("a.example"));
+    assert.ok(!statusA.config.webfetch.deniedDomains.includes("b.example"));
+    assert.ok(statusB.config.webfetch.deniedDomains.includes("b.example"));
+    assert.ok(!statusB.config.webfetch.deniedDomains.includes("a.example"));
+
+    // Project writes never leak into the shared global config.
+    const globalAfter = JSON.parse(readFileSync(mockA.globalConfigPath, "utf8")) as {
+      webfetch?: { deniedDomains?: string[] };
+    };
+    assert.deepEqual(globalAfter.webfetch?.deniedDomains, ["seed.example"]);
+
+    await cleanupA();
+    await cleanupB();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

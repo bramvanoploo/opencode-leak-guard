@@ -154,7 +154,12 @@ async function withMockedGuiModule(
   }
 }
 
-function createHarness(options: { statusImpl?: () => Promise<LeakGuardStatusPayload> } = {}) {
+function createHarness(
+  options: {
+    statusImpl?: () => Promise<LeakGuardStatusPayload>;
+    sessions?: { current?: () => unknown; list?: () => unknown[] };
+  } = {},
+) {
   const statusPayload: LeakGuardStatusPayload = {
     enabled: true,
     configPath: "/tmp/leak-guard.json",
@@ -177,6 +182,13 @@ function createHarness(options: { statusImpl?: () => Promise<LeakGuardStatusPayl
   const launched: string[] = [];
   const toasts: Array<{ description?: string; variant?: string }> = [];
   const rpcCalls: string[] = [];
+  // Per-call routing options (the 2nd RPC argument) so tests can assert which
+  // directory each call targets — the client half of multi-instance RPC routing.
+  const rpcOptsCalls: Array<{ method: string; args?: unknown; opts?: unknown }> = [];
+  const record = (method: string, args?: unknown, opts?: unknown) => {
+    rpcCalls.push(method);
+    rpcOptsCalls.push({ method, args, opts });
+  };
   const renderedUi: Array<{ ui: string; props: Record<string, unknown> }> = [];
   const addedSettingsPages: Array<{ title: string; render: () => unknown }> = [];
   const addedCommands: Array<{ id: string; run: () => void }> = [];
@@ -186,12 +198,12 @@ function createHarness(options: { statusImpl?: () => Promise<LeakGuardStatusPayl
   const rpcProxy = {
     status:
       options.statusImpl ??
-      (async () => {
-        rpcCalls.push("status");
+      (async (_input: unknown, opts?: unknown) => {
+        record("status", _input, opts);
         return statusPayload;
       }),
-    logs: async () => {
-      rpcCalls.push("logs");
+    logs: async (_input: unknown, opts?: unknown) => {
+      record("logs", _input, opts);
       return {
         ok: true,
         logPath: statusPayload.auditLogPath,
@@ -202,27 +214,30 @@ function createHarness(options: { statusImpl?: () => Promise<LeakGuardStatusPayl
         entries: [],
       };
     },
-    setEnabled: async (args: { enabled: boolean }) => {
-      rpcCalls.push("setEnabled");
+    setEnabled: async (args: { enabled: boolean }, opts?: unknown) => {
+      record("setEnabled", args, opts);
       statusPayload.enabled = args.enabled;
       statusPayload.config.enabled = args.enabled;
       return { ok: true, message: "Updated", status: statusPayload };
     },
-    applyHardening: async () => {
-      rpcCalls.push("applyHardening");
+    applyHardening: async (_input: unknown, opts?: unknown) => {
+      record("applyHardening", _input, opts);
       return { ok: true, message: "Hardened", status: statusPayload };
     },
-    applyPreset: async (args: { preset: LeakGuardConfig["preset"] }) => {
-      rpcCalls.push(`applyPreset:${args.preset}`);
+    applyPreset: async (args: { preset: LeakGuardConfig["preset"] }, opts?: unknown) => {
+      record(`applyPreset:${args.preset}`, args, opts);
       statusPayload.config.preset = args.preset;
       return { ok: true, message: "Preset applied", status: statusPayload };
     },
-    clearLogs: async () => {
-      rpcCalls.push("clearLogs");
+    clearLogs: async (_input: unknown, opts?: unknown) => {
+      record("clearLogs", _input, opts);
       return { ok: true, message: "Cleared", status: statusPayload };
     },
-    updateConfig: async (args: { config: LeakGuardConfig }) => {
-      rpcCalls.push("updateConfig");
+    updateConfig: async (
+      args: { config: LeakGuardConfig; scope?: "global" | "project"; resetAll?: boolean },
+      opts?: unknown,
+    ) => {
+      record("updateConfig", args, opts);
       statusPayload.config = args.config;
       return { ok: true, message: "Saved", status: statusPayload };
     },
@@ -232,7 +247,7 @@ function createHarness(options: { statusImpl?: () => Promise<LeakGuardStatusPayl
     id: "opencode-leak-guard",
     signal: { aborted: false },
     appearance: { font: () => "monospace" },
-    sessions: { current: () => ({ directory: "/proj" }) },
+    sessions: options.sessions ?? { current: () => ({ directory: "/proj" }) },
     desktop: {
       launch: async (path: string) => {
         launched.push(path);
@@ -256,6 +271,7 @@ function createHarness(options: { statusImpl?: () => Promise<LeakGuardStatusPayl
     launched,
     toasts,
     rpcCalls,
+    rpcOptsCalls,
     renderedUi,
     addedSettingsPages,
     addedCommands,
@@ -434,6 +450,122 @@ describe("gui bundle", () => {
       assert.equal(pillPartial.tone, "warning");
       const titlebarPartial = h.addedTitlebarItems[0]!() as { label: string };
       assert.equal(titlebarPartial.label, "Leak Guard warnings (partial)");
+    });
+  });
+
+  it("project tab renders the project view and hides global-only sections", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      // One companion makes "OpenCode Security Suite" render on the Global tab, so
+      // hiding it on the project tab proves the isProjectTab() gate, not an empty list.
+      h.statusPayload.companions = [
+        {
+          id: "opencode-sandbox",
+          packageName: "@bramvanoploo/opencode-sandbox",
+          title: "opencode-sandbox",
+          summary: "OS-level sandboxing for file tools, shell commands, and web fetches.",
+          recommendation: "Recommended alongside Leak Guard.",
+          repoUrl: "https://github.com/bramvanoploo/opencode-sandbox",
+          npmUrl: "https://www.npmjs.com/package/@bramvanoploo/opencode-sandbox",
+          installed: false,
+          active: false,
+          pendingRestart: false,
+        },
+      ];
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Global tab shows every section, including the suite.
+      const globalTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(globalTree.includes("Data Leak Rules"));
+      assert.ok(globalTree.includes("Display & Controls"));
+      assert.ok(globalTree.includes("OpenCode Security Suite"));
+      assert.ok(globalTree.includes("Links"));
+
+      // Switch to the current project tab through the ComposerPill row.
+      const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
+      const projectRow = pill.rows.find((r) => r.id === "project-settings");
+      assert.ok(projectRow?.run);
+      projectRow.run();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Project tab keeps Data Leak Rules (proves the body rendered, not the loading
+      // state) but drops the global-only sections.
+      const projectTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(projectTree.includes("Data Leak Rules"));
+      assert.ok(!projectTree.includes("Display & Controls"));
+      assert.ok(!projectTree.includes("OpenCode Security Suite"));
+      assert.ok(!projectTree.includes("Links"));
+    });
+  });
+
+  it("routes project-tab RPC to the project directory and keeps global-only RPC on the session directory", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      // The session is rooted at /proj but its project worktree is /proj-worktree, so
+      // the project tab's directory differs from the raw session directory — that is
+      // what makes the routing assertion meaningful.
+      const h = createHarness({
+        sessions: {
+          current: () => ({
+            directory: "/proj",
+            listedProject: { worktree: "/proj-worktree", name: "proj-worktree" },
+          }),
+        },
+      });
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const lastCall = (method: string) => {
+        const call = [...h.rpcOptsCalls].reverse().find((c) => c.method === method);
+        assert.ok(call);
+        return call;
+      };
+      const blockedEditor = () => {
+        const inputs = h.renderedUi.filter(
+          (c) => c.ui === "TextInput" && c.props.label === "Add Blocked websites (WebFetch)",
+        );
+        const input = inputs[inputs.length - 1];
+        assert.ok(input);
+        const addButton = h.renderedUi
+          .slice(h.renderedUi.indexOf(input) + 1)
+          .find((c) => c.ui === "Button" && c.props.children === "Add");
+        assert.ok(addButton);
+        return { input, addButton };
+      };
+
+      // Global tab: a saved field targets the session directory with scope "global".
+      h.addedSettingsPages[0]!.render();
+      const globalEditor = blockedEditor();
+      (globalEditor.input.props.onInput as (v: string) => void)("global.example");
+      (globalEditor.addButton.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      const globalSave = lastCall("updateConfig");
+      assert.deepEqual(globalSave.opts, { location: { directory: "/proj" } });
+      assert.equal((globalSave.args as { scope?: string }).scope, "global");
+
+      // Switch to the current project tab via the ComposerPill row.
+      const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
+      pill.rows.find((r) => r.id === "project-settings")!.run?.();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Project tab: a saved field targets the project worktree directory, scope "project".
+      h.addedSettingsPages[0]!.render();
+      const projectEditor = blockedEditor();
+      (projectEditor.input.props.onInput as (v: string) => void)("project.example");
+      (projectEditor.addButton.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      const projectSave = lastCall("updateConfig");
+      assert.deepEqual(projectSave.opts, { location: { directory: "/proj-worktree" } });
+      assert.equal((projectSave.args as { scope?: string }).scope, "project");
+
+      // Global-only RPC stays on the session directory even on a project tab.
+      const freshPill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
+      freshPill.rows.find((r) => r.id === "toggle")!.run?.();
+      await new Promise((r) => setTimeout(r, 10));
+      const toggle = lastCall("setEnabled");
+      assert.deepEqual(toggle.opts, { location: { directory: "/proj" } });
     });
   });
 });
