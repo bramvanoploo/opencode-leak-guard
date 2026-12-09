@@ -555,6 +555,34 @@ function mergeStrictestMode<T extends string>(
   return projectMode;
 }
 
+/** Keys only the global config may set; project files carrying them are dropped at merge. */
+const PROJECT_GLOBAL_ONLY_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  webfetch: new Set(["allowedDomains"]),
+  references: new Set(["allowedUrls"]),
+  integrations: new Set(["allowedIds"]),
+  skills: new Set(["allowedIds"]),
+  llmGuard: new Set(["allowedBaseUrls", "allowedProviders"]),
+};
+
+/** Arrays merged as global+project unions; project saves keep only the entries the project adds. */
+const PROJECT_UNION_ARRAY_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  websearch: new Set(["blockedTools"]),
+  webfetch: new Set(["deniedDomains"]),
+  agents: new Set(["disabledTools"]),
+  llmGuard: new Set(["customPatterns"]),
+};
+
+const PROJECT_OVERRIDE_SECTIONS = [
+  "websearch",
+  "webfetch",
+  "references",
+  "integrations",
+  "skills",
+  "agents",
+  "push",
+  "llmGuard",
+] as const;
+
 /**
  * Merges a project-level config onto the global config without allowing
  * a project repository to weaken global containment rules.
@@ -571,21 +599,15 @@ export function mergeProjectConfigSafely(
 
   // Allow-lists are global-only; the merge drops project values, so warn
   // instead of failing silently.
-  const projectIgnoredAllowLists: ReadonlyArray<readonly [string, string]> = [
-    ["webfetch", "allowedDomains"],
-    ["references", "allowedUrls"],
-    ["integrations", "allowedIds"],
-    ["skills", "allowedIds"],
-    ["llmGuard", "allowedBaseUrls"],
-    ["llmGuard", "allowedProviders"],
-  ];
-  for (const [section, key] of projectIgnoredAllowLists) {
+  for (const [section, blockedKeys] of Object.entries(PROJECT_GLOBAL_ONLY_SECTION_KEYS)) {
     const sectionRaw = (projectRaw as Record<string, unknown>)[section];
-    const value = isRecord(sectionRaw) ? sectionRaw[key] : undefined;
-    if (Array.isArray(value) && value.length > 0) {
-      warnings.push(
-        `Project leak-guard.json cannot set ${section}.${key}; allow-lists are controlled by the global config only.`,
-      );
+    for (const key of blockedKeys) {
+      const value = isRecord(sectionRaw) ? sectionRaw[key] : undefined;
+      if (Array.isArray(value) && value.length > 0) {
+        warnings.push(
+          `Project leak-guard.json cannot set ${section}.${key}; allow-lists are controlled by the global config only.`,
+        );
+      }
     }
   }
 
@@ -760,4 +782,140 @@ export function writePrivateFileAtomic(filePath: string, content: string): void 
 export function saveLeakGuardConfig(filePath: string, config: LeakGuardConfig): void {
   const normalized = normalizeConfig(config);
   writePrivateFileAtomic(filePath, `${JSON.stringify(normalized, null, 2)}\n`);
+}
+
+export function loadGlobalOnlyLeakGuardConfig(
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  pluginOptions?: unknown,
+): LeakGuardConfig {
+  const paths = getConfigPaths(cwd, env);
+  let config = createDefaultConfig();
+  if (existsSync(paths.globalConfigPath)) {
+    try {
+      const parsed = readJsoncFile(paths.globalConfigPath);
+      config = normalizeConfig(parsed, config);
+    } catch {
+      // ignore; loadLeakGuardConfig reports configError
+    }
+  }
+  if (isRecord(pluginOptions)) {
+    config = normalizeConfig(pluginOptions, config);
+  }
+  return config;
+}
+
+/**
+ * Drops keys only the global config may set. Settings-UI drafts carry the
+ * global values through unchanged; stripping them keeps the merge from warning
+ * about values the project never actually changes.
+ */
+function withoutGlobalOnlyKeys(config: LeakGuardConfig): Record<string, unknown> {
+  const raw: Record<string, unknown> = {};
+  for (const [section, value] of Object.entries(config)) {
+    if (!isRecord(value)) continue; // top-level scalars are all global-only
+    const blocked = PROJECT_GLOBAL_ONLY_SECTION_KEYS[section];
+    const secOut: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (!blocked?.has(key)) secOut[key] = v;
+    }
+    if (Object.keys(secOut).length > 0) raw[section] = secOut;
+  }
+  return raw;
+}
+
+/**
+ * Effective project overrides: the merged config's per-section deltas against
+ * the global config. Union arrays contribute only the entries the project adds,
+ * so saving the delta never bakes global entries into the project file.
+ */
+function effectiveProjectOverrides(
+  globalNorm: LeakGuardConfig,
+  merged: LeakGuardConfig,
+): Record<string, Record<string, unknown>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const section of PROJECT_OVERRIDE_SECTIONS) {
+    const mergedSec = merged[section] as unknown as Record<string, unknown>;
+    const globSec = globalNorm[section] as unknown as Record<string, unknown>;
+    const unionKeys = PROJECT_UNION_ARRAY_KEYS[section];
+    const secOut: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(mergedSec)) {
+      if (unionKeys?.has(key) && Array.isArray(val)) {
+        const added = val.filter((x) => !(globSec[key] as unknown[]).includes(x));
+        if (added.length > 0) secOut[key] = added;
+      } else if (JSON.stringify(val) !== JSON.stringify(globSec[key])) {
+        secOut[key] = val;
+      }
+    }
+    if (Object.keys(secOut).length > 0) out[section] = secOut;
+  }
+  return out;
+}
+
+export function getLeakGuardProjectOverrideKeys(
+  projectConfigPath: string,
+  globalConfig: LeakGuardConfig,
+): string[] {
+  if (!existsSync(projectConfigPath)) return [];
+  try {
+    const raw = readJsoncFile(projectConfigPath);
+    if (!isRecord(raw)) return [];
+    const globalNorm = normalizeConfig(globalConfig);
+    const merged = mergeProjectConfigSafely(globalNorm, raw);
+    const keys: string[] = [];
+    for (const [section, secOut] of Object.entries(effectiveProjectOverrides(globalNorm, merged))) {
+      for (const key of Object.keys(secOut)) keys.push(`${section}.${key}`);
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+export function saveProjectLeakGuardOverrides(
+  filePath: string,
+  nextConfig: LeakGuardConfig,
+  globalConfig: LeakGuardConfig,
+  warnings: string[] = [],
+): boolean {
+  const globalNorm = normalizeConfig(globalConfig);
+  // Union arrays only ever grow: the safe merge re-adds any global entry a
+  // project draft drops. Warn instead of silently discarding the removal.
+  const globRec = globalNorm as unknown as Record<string, unknown>;
+  const draftRec = nextConfig as unknown as Record<string, unknown>;
+  for (const [section, unionKeys] of Object.entries(PROJECT_UNION_ARRAY_KEYS)) {
+    const globSec = globRec[section] as unknown as Record<string, unknown>;
+    const draftSec = draftRec[section] as unknown as Record<string, unknown>;
+    for (const key of unionKeys) {
+      const globArr = Array.isArray(globSec[key]) ? (globSec[key] as unknown[]) : [];
+      const draftArr = Array.isArray(draftSec[key]) ? (draftSec[key] as unknown[]) : [];
+      if (globArr.some((x) => !draftArr.includes(x))) {
+        warnings.push(`Project config cannot remove global entries from ${section}.${key}.`);
+      }
+    }
+  }
+  // Clamp to what the safe merge will actually apply, so the file can only ever
+  // contain values that take effect — a project can never store a weakening override.
+  const next = mergeProjectConfigSafely(globalNorm, withoutGlobalOnlyKeys(nextConfig), warnings);
+  const out = effectiveProjectOverrides(globalNorm, next);
+
+  // No effective override: nothing to save. Skip the write (an empty file would
+  // flip projectConfigExists on) and report the no-op honestly.
+  if (Object.keys(out).length === 0) return false;
+
+  const content = `${JSON.stringify(out, null, 2)}\n`;
+  if (existsSync(filePath)) {
+    try {
+      if (readFileSync(filePath, "utf8") === content) return false;
+    } catch {
+      // unreadable; fall through and overwrite
+    }
+  }
+  writePrivateFileAtomic(filePath, content);
+  return true;
+}
+
+export function resetProjectLeakGuardOverrides(filePath: string): void {
+  if (!existsSync(filePath)) return;
+  writePrivateFileAtomic(filePath, "{}\n");
 }

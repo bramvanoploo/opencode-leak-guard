@@ -3,6 +3,7 @@
 ## OpenCode Desktop
 
 - **Settings → Leak Guard**:
+  - Switch between the **Global** tab and per-project tabs (one per known OpenCode project) to view or tighten each project's `.opencode/leak-guard.json` overrides. The project tab shows which keys override global settings and offers **Reset all overrides**; a project tab whose OpenCode instance is unreachable shows an honest error instead of another project's status.
   - Toggle Leak Guard on/off or switch between **Balanced**, **Maximum Lockdown**, and **Audit Only** presets.
   - Configure **Data Leak Rules** (`websearch`, `webfetch`, blocked websites, remote Git links, external integrations, push notifications) and **AI Privacy & Secret Scanning** (`secretScan`, **Local-only AI models**, **Approved private AI servers**).
   - Expand **Advanced protection options** to configure private network IP blocking (SSRF), skills access, custom secret regexes, and per-project `leak-guard.json` loading.

@@ -71,6 +71,7 @@ A repository's `.opencode/leak-guard.json` can **tighten** restrictions (for exa
 - It cannot relax `websearch.mode`, `webfetch.mode`, `references.mode`, `integrations.mode`, `skills.mode`, `push.mode`, or `llmGuard.secretScan`.
 - It cannot disable `webfetch.blockPrivateIps` or `llmGuard.localOnly` when enabled globally.
 - Allow-lists are global-only: `webfetch.allowedDomains`, `references.allowedUrls`, `integrations.allowedIds`, `skills.allowedIds`, `llmGuard.allowedBaseUrls`, and `llmGuard.allowedProviders` set in the project config are ignored (Leak Guard warns), because a project must not be able to widen what is allowed.
+- Union arrays can only grow: `websearch.blockedTools`, `webfetch.deniedDomains`, `agents.disabledTools`, and `llmGuard.customPatterns` are merged as global+project unions. A project config cannot remove an entry the global config lists — Leak Guard keeps the global entry and warns.
 
 ## Reloading Configuration
 
