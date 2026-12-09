@@ -2273,6 +2273,8 @@ export default Plugin.define({
               </Show>
             </SettingsCard>
 
+            {/* Global-only sections: display controls, companion suite, and links make no sense per-project. */}
+            <Show when={!isProjectTab()}>
             {/* 6. Display & Controls (identical across all 3 plugins) */}
               <SettingsCard>
               <CardHeader
@@ -2563,6 +2565,7 @@ export default Plugin.define({
                 )}
               </For>
             </ctx.ui.SettingsSection>
+            </Show>
             </Show>
           </div>
         );
