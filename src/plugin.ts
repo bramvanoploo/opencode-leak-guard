@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 
 import { Plugin } from "@opencode/plugin";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
@@ -15,11 +15,15 @@ import { createPluginUpdateTracker, UPDATE_CHECK_INTERVAL_MS } from "./plugin-up
 import {
   applyPresetToConfig,
   cloneConfig,
+  getLeakGuardProjectOverrideKeys,
   getPresetById,
   type LeakGuardConfig,
+  loadGlobalOnlyLeakGuardConfig,
   loadLeakGuardConfig,
   normalizeConfig,
+  resetProjectLeakGuardOverrides,
   saveLeakGuardConfig,
+  saveProjectLeakGuardOverrides,
 } from "./config.js";
 import { registerLeakGuardHooks } from "./hooks.js";
 import { applyHardenedOpenCodeConfig, auditOpenCodeConfigs } from "./opencode-audit.js";
@@ -80,14 +84,21 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         );
         const companions = updateTracker.enrichCompanions(rawCompanions, loadedPlugins);
         const selfUpdate = updateTracker.getSelfStatus(loadedPlugins);
+        const globalConfig = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
+        const projectOverrideKeys = globalConfig.loadProjectConfig
+          ? getLeakGuardProjectOverrideKeys(loaded.paths.projectConfigPath, globalConfig)
+          : [];
         return {
           enabled: currentConfig.enabled,
           configPath: loaded.paths.globalConfigPath,
           projectConfigPath: loaded.paths.projectConfigPath,
+          projectConfigExists: existsSync(loaded.paths.projectConfigPath),
           auditLogPath: loaded.paths.auditLogPath,
           ...(loaded.configError !== undefined ? { configError: loaded.configError } : {}),
           warnings: loaded.warnings,
           config: cloneConfig(currentConfig),
+          globalConfig: cloneConfig(globalConfig),
+          projectOverrideKeys,
           audit,
           companions,
           selfUpdate,
@@ -133,12 +144,35 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
       // Shared path for RPC-driven config changes: save, re-apply transforms, and
       // refresh the mtime stamp so the next status() poll does not treat our own
       // save as an out-of-band edit and reload a second time.
-      const persistConfig = async (next: LeakGuardConfig) => {
-        saveLeakGuardConfig(loaded.paths.globalConfigPath, next);
-        currentConfig = next;
+      const persistConfig = async (
+        next: LeakGuardConfig,
+        scope: "global" | "project" = "global",
+      ): Promise<{ wrote: boolean; warnings: string[]; disabled?: boolean }> => {
+        let wrote = true;
+        const warnings: string[] = [];
+        if (scope === "project") {
+          const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
+          if (!globalCfg.loadProjectConfig) {
+            // Project containment is off — a project file would never be read,
+            // so refuse instead of writing one and claiming success.
+            return { wrote: false, warnings, disabled: true };
+          }
+          wrote = saveProjectLeakGuardOverrides(loaded.paths.projectConfigPath, next, globalCfg, warnings);
+          loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+          currentConfig = loaded.config;
+        } else {
+          saveLeakGuardConfig(loaded.paths.globalConfigPath, next);
+          currentConfig = next;
+        }
         lastConfigStamp = configStamp();
         await reloadAll();
+        return { wrote, warnings };
       };
+
+      const baseForScope = (scope: "global" | "project"): LeakGuardConfig =>
+        scope === "global"
+          ? loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options)
+          : currentConfig;
 
       const notify = async (
         message: string,
@@ -192,7 +226,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         },
         async setEnabled(input: unknown) {
           const { enabled } = input as { enabled: boolean };
-          const next = cloneConfig(currentConfig);
+          const next = cloneConfig(loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options));
           next.enabled = enabled;
           await persistConfig(next);
           return {
@@ -202,26 +236,70 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           };
         },
         async applyPreset(input: unknown) {
-          const { preset } = input as { preset: string };
+          const { preset, scope } = input as { preset: string; scope?: "global" | "project" };
+          const targetScope = scope === "project" ? "project" : "global";
           const def = getPresetById(preset);
-          const next = applyPresetToConfig(currentConfig, preset);
+          const next = applyPresetToConfig(baseForScope(targetScope), preset);
           if (!def || !next) {
             return { ok: false, message: `Unknown preset: ${preset}`, status: await buildStatus() };
           }
-          await persistConfig(next);
+          const result = await persistConfig(next, targetScope);
+          const suffix = result.warnings.length > 0 ? ` ${result.warnings.join(" ")}` : "";
           return {
-            ok: true,
-            message: `Applied "${def.name}" preset.`,
+            ok: !result.disabled,
+            message:
+              targetScope === "project"
+                ? result.disabled
+                  ? "Project preset not applied — project config loading is disabled globally."
+                  : result.wrote
+                    ? `Applied "${def.name}" preset to project.${suffix}`
+                    : `No project changes saved — presets can only match or tighten global protection.${suffix}`
+                : `Applied "${def.name}" preset.${suffix}`,
             status: await buildStatus(),
           };
         },
         async updateConfig(input: unknown) {
-          const { config } = input as { config: unknown };
-          const next = normalizeConfig(config, currentConfig);
-          await persistConfig(next);
+          const { config, scope, resetAll } = input as {
+            config?: unknown;
+            scope?: "global" | "project";
+            resetAll?: boolean;
+          };
+          const targetScope = scope === "project" ? "project" : "global";
+          if (targetScope === "project" && resetAll) {
+            resetProjectLeakGuardOverrides(loaded.paths.projectConfigPath);
+            loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+            currentConfig = loaded.config;
+            lastConfigStamp = configStamp();
+            await reloadAll();
+            return {
+              ok: true,
+              message: "Reset all project Leak Guard overrides to global defaults.",
+              status: await buildStatus(),
+            };
+          }
+          // Without a config this would silently rewrite the file from its own
+          // values (dropping JSONC comments). Only the project-scope resetAll
+          // call above is allowed without one.
+          if (config === undefined) {
+            return {
+              ok: false,
+              message: "updateConfig requires a config object.",
+              status: await buildStatus(),
+            };
+          }
+          const next = normalizeConfig(config, baseForScope(targetScope));
+          const result = await persistConfig(next, targetScope);
+          const suffix = result.warnings.length > 0 ? ` ${result.warnings.join(" ")}` : "";
           return {
-            ok: true,
-            message: "Saved Leak Guard configuration.",
+            ok: !result.disabled,
+            message:
+              targetScope === "project"
+                ? result.disabled
+                  ? "Project overrides not saved — project config loading is disabled globally."
+                  : result.wrote
+                    ? `Saved project Leak Guard overrides.${suffix}`
+                    : `No project changes saved — project settings can only match or tighten global protection.${suffix}`
+                : "Saved Leak Guard configuration.",
             status: await buildStatus(),
           };
         },

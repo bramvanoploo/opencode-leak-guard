@@ -14,10 +14,13 @@ export interface LeakGuardStatusPayload {
   enabled: boolean;
   configPath: string;
   projectConfigPath: string;
+  projectConfigExists?: boolean;
   auditLogPath: string;
   configError?: string;
   warnings: string[];
   config: LeakGuardConfig;
+  globalConfig?: LeakGuardConfig;
+  projectOverrideKeys?: string[];
   audit: OpenCodeAuditReport;
   companions: Array<
     CompanionPluginStatus & {
@@ -145,10 +148,13 @@ const STATUS_PAYLOAD_SCHEMA = {
     enabled: { type: "boolean" },
     configPath: { type: "string" },
     projectConfigPath: { type: "string" },
+    projectConfigExists: { type: "boolean" },
     auditLogPath: { type: "string" },
     configError: { type: "string" },
     warnings: { type: "array", items: { type: "string" } },
     config: CONFIG_SCHEMA,
+    globalConfig: CONFIG_SCHEMA,
+    projectOverrideKeys: { type: "array", items: { type: "string" } },
     audit: AUDIT_REPORT_SCHEMA,
     companions: { type: "array", items: COMPANION_STATUS_SCHEMA },
     selfUpdate: PLUGIN_UPDATE_INFO_SCHEMA,
@@ -188,7 +194,9 @@ export const LeakGuardRpc = Rpc.define({
     setEnabled: {
       input: {
         type: "object",
-        properties: { enabled: { type: "boolean" } },
+        properties: {
+          enabled: { type: "boolean" },
+        },
         required: ["enabled"],
         additionalProperties: false,
       },
@@ -197,7 +205,10 @@ export const LeakGuardRpc = Rpc.define({
     applyPreset: {
       input: {
         type: "object",
-        properties: { preset: { type: "string", enum: ["lockdown", "balanced", "audit-only"] } },
+        properties: {
+          preset: { type: "string", enum: ["lockdown", "balanced", "audit-only"] },
+          scope: { type: "string", enum: ["global", "project"] },
+        },
         required: ["preset"],
         additionalProperties: false,
       },
@@ -206,8 +217,11 @@ export const LeakGuardRpc = Rpc.define({
     updateConfig: {
       input: {
         type: "object",
-        properties: { config: CONFIG_SCHEMA },
-        required: ["config"],
+        properties: {
+          config: CONFIG_SCHEMA,
+          scope: { type: "string", enum: ["global", "project"] },
+          resetAll: { type: "boolean" },
+        },
         additionalProperties: false,
       },
       output: ACTION_RESULT_SCHEMA,
