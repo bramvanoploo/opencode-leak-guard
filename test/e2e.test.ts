@@ -455,7 +455,7 @@ test("E2E: notify prefers the TUI toast and falls back to console when it throws
   }
 });
 
-test("E2E: project overrides tighten global, weakening saves are honest no-ops, resetAll clears", async () => {
+test("E2E: project overrides fully override global, resetAll clears, setEnabled scopes", async () => {
   const root = mkdtempSync(join(tmpdir(), "lg-e2e-proj-"));
   const projectDir = join(root, "project");
   const mock = createMockPluginContext(root, projectDir);
@@ -475,18 +475,17 @@ test("E2E: project overrides tighten global, weakening saves are honest no-ops, 
     assert.equal(seeded.ok, true);
     assert.equal(existsSync(mock.globalConfigPath), true);
 
-    // 2. A weakening attempt stores nothing, says so honestly, and creates no file.
+    // 2. A loosening override is saved in full: no clamping, no warning, file created.
     const st1 = (await rpc.status({})) as LeakGuardStatusPayload;
-    const weakened = {
+    const loosened = {
       ...st1.config,
-      enabled: false,
       webfetch: { ...st1.config.webfetch, mode: "allow" as const, blockPrivateIps: false },
       llmGuard: { ...st1.config.llmGuard, secretScan: "off" as const },
     };
-    const noOp = (await rpc.updateConfig({ config: weakened, scope: "project" })) as LeakGuardActionResult;
-    assert.equal(noOp.ok, true);
-    assert.match(noOp.message, /No project changes saved/i);
-    assert.equal(existsSync(projectConfigPath), false);
+    const loosenedSave = (await rpc.updateConfig({ config: loosened, scope: "project" })) as LeakGuardActionResult;
+    assert.equal(loosenedSave.ok, true);
+    assert.match(loosenedSave.message, /Saved project Leak Guard overrides/i);
+    assert.equal(existsSync(projectConfigPath), true);
 
     // 3. Project scope: tighten (extra denied domain + fewer redirects).
     const tightened = {
@@ -504,13 +503,13 @@ test("E2E: project overrides tighten global, weakening saves are honest no-ops, 
     const projFile = JSON.parse(readFileSync(projectConfigPath, "utf8")) as {
       webfetch?: Record<string, unknown>;
     };
-    assert.deepEqual(projFile.webfetch, { deniedDomains: ["extra.example"], maxRedirects: 2 });
+    assert.deepEqual(projFile.webfetch, { deniedDomains: ["evil.example", "extra.example"], maxRedirects: 2 });
     assert.deepEqual(
       [...(saved.status.projectOverrideKeys ?? [])].sort(),
       ["webfetch.deniedDomains", "webfetch.maxRedirects"],
     );
     assert.equal(saved.status.projectConfigExists, true);
-    // The effective merged config sees the union and the stricter redirect cap.
+    // The merged config sees the project's deny-list (it includes the global entry) and the stricter redirect cap.
     assert.deepEqual(saved.status.config.webfetch.deniedDomains, ["evil.example", "extra.example"]);
     assert.equal(saved.status.config.webfetch.maxRedirects, 2);
     const projContentAfterSave = readFileSync(projectConfigPath, "utf8");
@@ -532,7 +531,8 @@ test("E2E: project overrides tighten global, weakening saves are honest no-ops, 
     };
     assert.deepEqual(globalAfter.webfetch?.deniedDomains, ["evil.example"]);
 
-    // 5. setEnabled is global-only: it persists to the global file, never the project file.
+    // 5. setEnabled defaults to global scope: it persists to the global file,
+    // never the project file.
     const paused = (await rpc.setEnabled({ enabled: false })) as LeakGuardActionResult;
     assert.equal(paused.ok, true);
     assert.equal(paused.status.enabled, false);
@@ -540,13 +540,51 @@ test("E2E: project overrides tighten global, weakening saves are honest no-ops, 
     assert.equal(globalSaved.enabled, false);
     assert.equal(readFileSync(projectConfigPath, "utf8"), "{}\n");
 
+    // 6. Project scope: turning the project off writes only the project file;
+    // the global choice and other projects stay untouched.
+    await rpc.setEnabled({ enabled: true }); // global back on
+    const projectOff = (await rpc.setEnabled({ enabled: false, scope: "project" })) as LeakGuardActionResult;
+    assert.equal(projectOff.ok, true);
+    assert.match(projectOff.message, /for this project/i);
+    assert.equal(projectOff.status.enabled, false); // merged: the project's choice wins
+    assert.equal(projectOff.status.globalConfig?.enabled, true);
+    assert.ok((projectOff.status.projectOverrideKeys ?? []).includes("enabled"));
+    const projectSaved = JSON.parse(readFileSync(projectConfigPath, "utf8")) as { enabled?: boolean };
+    assert.equal(projectSaved.enabled, false);
+    const globalStillOn = JSON.parse(readFileSync(mock.globalConfigPath, "utf8")) as { enabled?: boolean };
+    assert.equal(globalStillOn.enabled, true);
+
     await cleanup();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("E2E: project scope warns when it tries to remove global union entries", async () => {
+test("E2E: countProjectConfigs counts existing project configs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-count-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanup = await (plugin as unknown as { setup: (c: unknown) => Promise<() => Promise<void>> }).setup(mock.ctx);
+    const rpc = mock.getRpc();
+
+    mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+    writeFileSync(join(projectDir, ".opencode", "leak-guard.json"), "{}");
+
+    const withConfig = (await rpc.countProjectConfigs({ directories: [projectDir] })) as { count: number };
+    assert.equal(withConfig.count, 1);
+    const withoutConfig = (await rpc.countProjectConfigs({ directories: [join(root, "empty-dir")] })) as { count: number };
+    assert.equal(withoutConfig.count, 0);
+
+    await cleanup();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("E2E: project scope clears global entries under full override", async () => {
   const root = mkdtempSync(join(tmpdir(), "lg-e2e-union-"));
   const projectDir = join(root, "project");
   const mock = createMockPluginContext(root, projectDir);
@@ -565,7 +603,7 @@ test("E2E: project scope warns when it tries to remove global union entries", as
     })) as LeakGuardActionResult;
     assert.equal(seeded.ok, true);
 
-    // A project draft that drops the global entry while adding a real tightening.
+    // A project draft that clears the global deny-list while tightening redirects.
     const st = (await rpc.status({})) as LeakGuardStatusPayload;
     const dropping = (await rpc.updateConfig({
       config: {
@@ -575,12 +613,15 @@ test("E2E: project scope warns when it tries to remove global union entries", as
       scope: "project",
     })) as LeakGuardActionResult;
     assert.equal(dropping.ok, true);
-    assert.match(dropping.message, /cannot remove global entries from webfetch\.deniedDomains/i);
-    // The tightening is saved; the dropped global entry is never written.
+    assert.match(dropping.message, /Saved project Leak Guard overrides/i);
+    assert.doesNotMatch(dropping.message, /cannot remove global entries/i);
+    // Full override: the project's empty deny-list and the tightened cap are both stored.
     const projFile = JSON.parse(readFileSync(projectConfigPath, "utf8")) as {
       webfetch?: Record<string, unknown>;
     };
-    assert.deepEqual(projFile.webfetch, { maxRedirects: 2 });
+    assert.deepEqual(projFile.webfetch, { deniedDomains: [], maxRedirects: 2 });
+    // The merged config sees the project's empty deny-list: it cleared the global entry.
+    assert.deepEqual(dropping.status.config.webfetch.deniedDomains, []);
 
     await cleanup();
   } finally {
@@ -676,15 +717,15 @@ test("E2E: two plugin instances in different project dirs isolate their project 
     })) as LeakGuardActionResult;
     assert.equal(savedB.ok, true);
 
-    // Each project file holds only its own override and never the other's.
+    // Each project file holds its own full deny-list (the global seed it spread plus its own entry), and never the other project's entry.
     const projAPath = join(dirA, ".opencode", "leak-guard.json");
     const projBPath = join(dirB, ".opencode", "leak-guard.json");
     assert.equal(existsSync(projAPath), true);
     assert.equal(existsSync(projBPath), true);
     const projA = JSON.parse(readFileSync(projAPath, "utf8")) as { webfetch?: { deniedDomains?: string[] } };
     const projB = JSON.parse(readFileSync(projBPath, "utf8")) as { webfetch?: { deniedDomains?: string[] } };
-    assert.deepEqual(projA.webfetch?.deniedDomains, ["a.example"]);
-    assert.deepEqual(projB.webfetch?.deniedDomains, ["b.example"]);
+    assert.deepEqual(projA.webfetch?.deniedDomains, ["seed.example", "a.example"]);
+    assert.deepEqual(projB.webfetch?.deniedDomains, ["seed.example", "b.example"]);
 
     // The merged views stay isolated: neither project sees the other's domain.
     const statusA = (await rpcA.status({})) as LeakGuardStatusPayload;
@@ -702,6 +743,145 @@ test("E2E: two plugin instances in different project dirs isolate their project 
 
     await cleanupA();
     await cleanupB();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("E2E: setEnabled off reverts opencode.json hardening; on re-applies it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-toggle-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    await (plugin as unknown as { setup: (c: unknown) => Promise<() => Promise<void>> }).setup(mock.ctx);
+    const rpc = mock.getRpc();
+
+    // Seed a pre-hardening opencode.json, then harden it.
+    const original = JSON.stringify({ model: "anthropic/claude-sonnet", share: "manual" }, null, 2) + "\n";
+    mkdirSync(join(root, "opencode"), { recursive: true });
+    writeFileSync(mock.openCodeGlobalPath, original);
+    const hardened = (await rpc.applyHardening({})) as LeakGuardActionResult;
+    assert.equal(hardened.ok, true);
+    assert.ok(existsSync(`${mock.openCodeGlobalPath}.bak`));
+    assert.notEqual(readFileSync(mock.openCodeGlobalPath, "utf8"), original);
+
+    // Turn off → opencode.json reverts to the original bytes, .bak kept.
+    const off = (await rpc.setEnabled({ enabled: false })) as LeakGuardActionResult;
+    assert.equal(off.ok, true);
+    assert.match(off.message, /reverted/i);
+    assert.equal(readFileSync(mock.openCodeGlobalPath, "utf8"), original);
+    assert.ok(existsSync(`${mock.openCodeGlobalPath}.bak`));
+
+    // Turn on → hardening re-applied.
+    const on = (await rpc.setEnabled({ enabled: true })) as LeakGuardActionResult;
+    assert.equal(on.ok, true);
+    assert.match(on.message, /re-applied/i);
+    const reparsed = JSON.parse(readFileSync(mock.openCodeGlobalPath, "utf8")) as Record<string, unknown>;
+    assert.equal(reparsed.websearch, false);
+    assert.equal(reparsed.share, "disabled");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("E2E: enabling an unconfigured project automatically applies Maximum Lockdown preset", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-proj-lockdown-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanup = await (
+      plugin as unknown as { setup: (c: unknown) => Promise<(() => Promise<void>) | void> }
+    ).setup(mock.ctx);
+
+    try {
+      const rpc = mock.getRpc();
+      // Disable global so enabling the unconfigured project is a real enable transition.
+      await rpc.setEnabled({ enabled: false });
+      assert.equal(existsSync(join(projectDir, ".opencode", "leak-guard.json")), false);
+
+      const res = (await rpc.setEnabled({ enabled: true, scope: "project" })) as LeakGuardActionResult;
+      assert.equal(res.ok, true);
+      assert.match(res.message, /Maximum Lockdown/);
+      assert.equal(res.status.enabled, true);
+      assert.equal(res.status.config.webfetch.mode, "block");
+      assert.equal(res.status.config.skills.mode, "block");
+      assert.equal(res.status.config.llmGuard.localOnly, true);
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("E2E: custom presets enforce unique names and apply across global and project scopes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-custom-preset-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanup = await (
+      plugin as unknown as { setup: (c: unknown) => Promise<(() => Promise<void>) | void> }
+    ).setup(mock.ctx);
+
+    try {
+      const rpc = mock.getRpc();
+
+      // Reject empty name and built-in duplicate names (case-insensitive).
+      const empty = (await rpc.saveCustomPreset({ name: "   " })) as LeakGuardActionResult;
+      assert.equal(empty.ok, false);
+      const dupBuiltin = (await rpc.saveCustomPreset({ name: "Maximum Lockdown" })) as LeakGuardActionResult;
+      assert.equal(dupBuiltin.ok, false);
+      assert.match(dupBuiltin.message, /already exists/i);
+
+      // Save a valid custom preset.
+      const base = ((await rpc.status({})) as LeakGuardStatusPayload).config;
+      base.webfetch.mode = "block";
+      base.llmGuard.secretScan = "redact";
+      const saved = (await rpc.saveCustomPreset({
+        name: "My Strict Preset",
+        config: base,
+        scope: "global",
+      })) as LeakGuardActionResult;
+      assert.equal(saved.ok, true);
+      assert.equal(saved.status.globalConfig?.customPresets?.length, 1);
+      const customId = saved.status.globalConfig!.customPresets![0]!.id;
+
+      // Reject duplicate custom preset name (case-insensitive).
+      const dupCustom = (await rpc.saveCustomPreset({ name: "  my strict preset " })) as LeakGuardActionResult;
+      assert.equal(dupCustom.ok, false);
+      assert.match(dupCustom.message, /already exists/i);
+
+      // Reset global to audit-only, then apply custom preset to project.
+      await rpc.applyPreset({ preset: "audit-only", scope: "global" });
+      const projApplied = (await rpc.applyPreset({
+        preset: customId,
+        scope: "project",
+      })) as LeakGuardActionResult;
+      assert.equal(projApplied.ok, true);
+      assert.equal(projApplied.status.config.webfetch.mode, "block");
+      assert.equal(projApplied.status.config.llmGuard.secretScan, "redact");
+
+      // Also apply custom preset to global, then delete it: both global and project fall back to Maximum Lockdown.
+      await rpc.applyPreset({ preset: customId, scope: "global" });
+      const deleted = (await rpc.deleteCustomPreset({
+        id: customId,
+        directories: [projectDir],
+      })) as LeakGuardActionResult;
+      assert.equal(deleted.ok, true);
+      assert.equal(deleted.status.globalConfig?.customPresets?.length ?? 0, 0);
+      assert.equal(deleted.status.globalConfig?.preset, "lockdown");
+      assert.equal(deleted.status.globalConfig?.llmGuard.localOnly, true);
+      assert.equal(deleted.status.config.webfetch.mode, "block");
+      assert.equal(deleted.status.config.llmGuard.localOnly, true);
+    } finally {
+      await cleanup?.();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

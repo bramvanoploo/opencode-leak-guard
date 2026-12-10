@@ -161,7 +161,13 @@ test("registerLeakGuardHooks covers prompt, allowlists, redact, localOnly, and s
     let cfg = createDefaultConfig();
     cfg.websearch.mode = "prompt";
     cfg.references = { mode: "allowlist", allowedUrls: ["https://github.com/trusted/"] };
-    cfg.integrations = { mode: "allowlist", allowedIds: ["trusted-int"] };
+    cfg.integrations = {
+      mode: "allowlist",
+      allowedIds: ["trusted-int"],
+      disabledIds: [],
+      connectDisabledIds: [],
+      disabledConnectMethods: [],
+    };
     cfg.skills = { mode: "allowlist", allowedIds: ["trusted-skill"] };
     cfg.agents.disabledTools = ["dangerous_tool"];
     cfg.push.mode = "redact";
@@ -1149,7 +1155,13 @@ test("integration.transform allows local service integrations when localOnly is 
 
   try {
     const cfg = createDefaultConfig();
-    cfg.integrations = { mode: "block", allowedIds: [] };
+    cfg.integrations = {
+      mode: "block",
+      allowedIds: [],
+      disabledIds: [],
+      connectDisabledIds: [],
+      disabledConnectMethods: [],
+    };
     cfg.llmGuard.localOnly = true;
 
     let transformFn: ((editor: { list: () => Array<{ id: string }>; remove: (id: string) => void }) => void) | undefined;
@@ -1201,7 +1213,13 @@ test("integration.transform allows local service integrations when localOnly is 
     );
 
     // localOnly + integrations.mode="allowlist": both local services and allowlisted IDs stay.
-    cfg.integrations = { mode: "allowlist", allowedIds: ["trusted-int"] };
+    cfg.integrations = {
+      mode: "allowlist",
+      allowedIds: ["trusted-int"],
+      disabledIds: [],
+      connectDisabledIds: [],
+      disabledConnectMethods: [],
+    };
     assert.deepEqual(
       runTransform(["ollama", "trusted-int", "github"]),
       ["github"],
@@ -1209,11 +1227,58 @@ test("integration.transform allows local service integrations when localOnly is 
 
     // localOnly=false + integrations.mode="block": ollama is blocked as an integration again.
     cfg.llmGuard.localOnly = false;
-    cfg.integrations = { mode: "block", allowedIds: [] };
+    cfg.integrations = {
+      mode: "block",
+      allowedIds: [],
+      disabledIds: [],
+      connectDisabledIds: [],
+      disabledConnectMethods: [],
+    };
     assert.deepEqual(
       runTransform(["ollama", "github"]),
       ["ollama", "github"],
     );
+
+    // integrations.mode="allow" + integrations.disabledIds: only disabledIds are removed.
+    cfg.integrations = {
+      mode: "allow",
+      allowedIds: [],
+      disabledIds: ["github"],
+      connectDisabledIds: [],
+      disabledConnectMethods: [],
+    };
+    assert.deepEqual(
+      runTransform(["ollama", "github"]),
+      ["github"],
+    );
+
+    // integrations.connectDisabledIds & disabledConnectMethods remove connection methods without removing usable integrations.
+    const removedMethods: Array<{ id: string; type: string }> = [];
+    cfg.integrations = {
+      mode: "allow",
+      allowedIds: [],
+      disabledIds: [],
+      connectDisabledIds: ["linear"],
+      disabledConnectMethods: ["oauth"],
+    };
+    transformFn!({
+      list: () => [{ id: "linear" }, { id: "github" }],
+      remove: () => {
+        throw new Error("should not remove integration itself");
+      },
+      method: {
+        list: (id: string) =>
+          id === "linear"
+            ? [{ type: "key" }, { type: "oauth" }]
+            : [{ type: "oauth" }, { type: "env" }],
+        remove: (id: string, m: { type: string }) => removedMethods.push({ id, type: m.type }),
+      },
+    } as never);
+    assert.deepEqual(removedMethods, [
+      { id: "linear", type: "key" },
+      { id: "linear", type: "oauth" },
+      { id: "github", type: "oauth" },
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

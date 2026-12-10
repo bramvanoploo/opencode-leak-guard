@@ -72,7 +72,7 @@ Then add `/path/to/opencode-leak-guard` to `"plugins"` in `~/.config/opencode/op
 
 ## Documentation
 
-- [Configuration & Presets](./documentation/configuration.md) — `leak-guard.json`, JSONC support, built-in presets (`balanced`, `lockdown`, `audit-only`), and project containment rules.
+- [Configuration & Presets](./documentation/configuration.md) — `leak-guard.json`, JSONC support, built-in presets (`balanced`, `lockdown`, `audit-only`), and project overrides.
 - [`opencode.json` Hardening & Audit](./documentation/opencode-hardening.md) — static OpenCode settings (`websearch`, `share`, `update`, `automations`, `policies`) and one-click hardening.
 - [Desktop UI & TUI Commands](./documentation/desktop-and-tui.md) — **Settings → Leak Guard**, composer pill, titlebar status button, slash commands (`/leak-audit`, `/leak-lockdown`, `/leak-log`), and TUI Command Palette actions.
 - [Security Model & Limits](./documentation/security.md) — what the plugin covers, secret-scanning rules, and OS-level boundaries it cannot cross.

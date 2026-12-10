@@ -158,6 +158,8 @@ function createHarness(
   options: {
     statusImpl?: () => Promise<LeakGuardStatusPayload>;
     sessions?: { current?: () => unknown; list?: () => unknown[] };
+    projectConfigCount?: number;
+    loadProjectConfig?: boolean;
   } = {},
 ) {
   const statusPayload: LeakGuardStatusPayload = {
@@ -179,6 +181,9 @@ function createHarness(
     },
     companions: [],
   };
+  if (options.loadProjectConfig !== undefined) {
+    statusPayload.config.loadProjectConfig = options.loadProjectConfig;
+  }
   const launched: string[] = [];
   const toasts: Array<{ description?: string; variant?: string }> = [];
   const rpcCalls: string[] = [];
@@ -190,7 +195,7 @@ function createHarness(
     rpcOptsCalls.push({ method, args, opts });
   };
   const renderedUi: Array<{ ui: string; props: Record<string, unknown> }> = [];
-  const addedSettingsPages: Array<{ title: string; render: () => unknown }> = [];
+  const addedSettingsPages: Array<{ title: string; render: (input?: { target?: string }) => unknown }> = [];
   const addedCommands: Array<{ id: string; run: () => void }> = [];
   const addedPills: Array<{ id: string; show: (input: unknown) => unknown }> = [];
   const addedTitlebarItems: Array<() => unknown> = [];
@@ -240,6 +245,10 @@ function createHarness(
       record("updateConfig", args, opts);
       statusPayload.config = args.config;
       return { ok: true, message: "Saved", status: statusPayload };
+    },
+    countProjectConfigs: async (args: { directories?: string[] }, opts?: unknown) => {
+      record("countProjectConfigs", args, opts);
+      return { count: options.projectConfigCount ?? 0 };
     },
   };
 
@@ -296,12 +305,22 @@ describe("gui bundle", () => {
       assert.equal(h.addedPills.length, 1);
       assert.equal(h.addedTitlebarItems.length, 1);
 
-      const tree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      // Default render lands on the Settings & Info tab: display settings, suite, links.
+      const infoTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      // Static JSX text is serialized inside the mock node's html property with entities encoded
+      assert.ok(infoTree.includes("Settings & Info"));
+      assert.ok(!infoTree.includes("Enable Leak Guard"));
+      assert.ok(!infoTree.includes("Data Leak Rules"));
+      assert.ok(infoTree.includes("Display & Controls"));
+      assert.ok(infoTree.includes("Links"));
+      // The configuration-file path in Display & Controls renders in the mono font.
+      assert.ok(infoTree.includes('"font-family":"monospace"'));
+
+      const tree = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "channel-policies" }));
       assert.ok(tree.includes("Data Leak Rules"));
       assert.ok(tree.includes("AI Privacy & Secret Scanning"));
       assert.ok(tree.includes("OpenCode Security Check"));
-      assert.ok(tree.includes("Display & Controls"));
-      assert.ok(tree.includes('"font-family":"monospace"'));
+      assert.ok(!tree.includes("Display & Controls"));
 
       const localOnlySwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Local-only AI models",
@@ -316,15 +335,32 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 5));
       assert.deepEqual(h.launched, ["/tmp/leak-guard.json"]);
 
-      // Verify enable switch toggles Leak Guard cleanly
+      // The per-scope enable toggle lives in the hero (Global tab after the
+      // channel-policies render above); toggling off saves enabled:false with scope "global".
       const enableSwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Enable Leak Guard",
       );
-      assert.ok(enableSwitch);
+      assert.ok(enableSwitch, "enable toggle renders in the Global hero");
+      assert.equal(enableSwitch.props.checked, true);
       (enableSwitch.props.onChange as (checked: boolean) => void)(false);
       await new Promise((r) => setTimeout(r, 10));
       assert.ok(h.rpcCalls.includes("setEnabled"));
       assert.equal(h.statusPayload.enabled, false);
+      const setCall = [...h.rpcOptsCalls].reverse().find((c) => c.method === "setEnabled");
+      assert.equal((setCall?.args as { scope?: string })?.scope, "global");
+
+      // Search navigation: the enable entry lands on the Global hero, display entries on
+      // Settings & Info, rule entries on global.
+      const navToggle = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "leak-guard-enabled" }));
+      assert.ok(navToggle.includes("Enable Leak Guard"));
+      assert.ok(navToggle.includes("Data Leak Rules"));
+      assert.ok(!navToggle.includes("Display & Controls"));
+      const navDisplay = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "show-bubble" }));
+      assert.ok(navDisplay.includes("Display & Controls"));
+      assert.ok(!navDisplay.includes("Data Leak Rules"));
+      const navGlobal = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "channel-policies" }));
+      assert.ok(navGlobal.includes("Data Leak Rules"));
+      assert.ok(!navGlobal.includes("Display & Controls"));
     });
   });
 
@@ -337,7 +373,7 @@ describe("gui bundle", () => {
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
 
-      const tree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      const tree = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "channel-policies" }));
       assert.ok(tree.includes("Partially protected"));
       assert.ok(!tree.includes('"label":"Protected"'));
     });
@@ -349,7 +385,7 @@ describe("gui bundle", () => {
       const h = createHarness();
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
-      h.addedSettingsPages[0]!.render();
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
 
       const input = h.renderedUi.find(
         (c) => c.ui === "TextInput" && c.props.label === "Add Blocked websites (WebFetch)",
@@ -384,7 +420,7 @@ describe("gui bundle", () => {
       const h = createHarness({ statusImpl: () => new Promise<LeakGuardStatusPayload>(() => {}) });
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
-      h.addedSettingsPages[0]!.render();
+      h.addedSettingsPages[0]!.render({ target: "show-bubble" });
 
       const bubbleSwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Show prompt bubble",
@@ -404,7 +440,7 @@ describe("gui bundle", () => {
       h.statusPayload.config.llmGuard.localOnly = true;
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
-      h.addedSettingsPages[0]!.render();
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
 
       // Invalid private AI server URL must show error toast and skip updateConfig
       const endpointInput = h.renderedUi.find(
@@ -453,12 +489,12 @@ describe("gui bundle", () => {
     });
   });
 
-  it("project tab renders the project view and hides global-only sections", async () => {
+  it("project tab renders the project view and hides the Settings & Info sections", async () => {
     await withMockedGuiModule(async (loadGui, tokens) => {
       const mod = loadGui();
       const h = createHarness();
-      // One companion makes "OpenCode Security Suite" render on the Global tab, so
-      // hiding it on the project tab proves the isProjectTab() gate, not an empty list.
+      // One companion makes "OpenCode Security Suite" render on the Settings & Info
+      // tab, so hiding it on the project tab proves the tab gate, not an empty list.
       h.statusPayload.companions = [
         {
           id: "opencode-sandbox",
@@ -476,12 +512,18 @@ describe("gui bundle", () => {
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
 
-      // Global tab shows every section, including the suite.
-      const globalTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      // Settings & Info tab shows display controls, the suite, and links.
+      const infoTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(infoTree.includes("Display & Controls"));
+      assert.ok(infoTree.includes("OpenCode Security Suite"));
+      assert.ok(infoTree.includes("Links"));
+
+      // Global tab keeps the rules but no longer carries the info-tab sections.
+      const globalTree = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "channel-policies" }));
       assert.ok(globalTree.includes("Data Leak Rules"));
-      assert.ok(globalTree.includes("Display & Controls"));
-      assert.ok(globalTree.includes("OpenCode Security Suite"));
-      assert.ok(globalTree.includes("Links"));
+      assert.ok(!globalTree.includes("Display & Controls"));
+      assert.ok(!globalTree.includes("OpenCode Security Suite"));
+      assert.ok(!globalTree.includes("Links"));
 
       // Switch to the current project tab through the ComposerPill row.
       const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
@@ -497,6 +539,199 @@ describe("gui bundle", () => {
       assert.ok(!projectTree.includes("Display & Controls"));
       assert.ok(!projectTree.includes("OpenCode Security Suite"));
       assert.ok(!projectTree.includes("Links"));
+    });
+  });
+
+  it("bubble offers per-scope enable/disable toggles", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.projectEnabled = true;
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pill = h.addedPills[0]!.show({}) as {
+        rows: Array<{ id: string; label?: string; detail?: string; tone?: string; run?: () => void }>;
+      };
+      const projectRow = pill.rows.find((r) => r.id === "toggle-project");
+      const globalRow = pill.rows.find((r) => r.id === "toggle-global");
+      assert.ok(projectRow, "bubble shows the project enable/disable toggle");
+      assert.ok(globalRow, "bubble shows the global enable/disable toggle");
+      assert.equal(projectRow!.label, "Turn off Leak Guard for this project");
+      assert.equal(projectRow!.detail, "On");
+      assert.equal(projectRow!.tone, "success", "enabled toggle icon matches the bubble's protected color");
+      assert.equal(globalRow!.label, "Turn off Leak Guard globally");
+      assert.equal(globalRow!.detail, "On");
+      assert.equal(globalRow!.tone, "success", "enabled toggle icon matches the bubble's protected color");
+      const separatorTopIndex = pill.rows.findIndex((r) => r.id === "separator-top");
+      assert.ok(separatorTopIndex >= 0, "separator row renders above the toggles");
+      assert.ok(
+        separatorTopIndex < pill.rows.findIndex((r) => r.id === "toggle-project"),
+        "separator-top precedes the toggle rows",
+      );
+
+      projectRow!.run?.();
+      await new Promise((r) => setTimeout(r, 15));
+      const projectCall = [...h.rpcOptsCalls].reverse().find((c) => c.method === "setEnabled");
+      assert.ok(projectCall);
+      assert.equal((projectCall!.args as any).scope, "project");
+      assert.equal((projectCall!.args as any).enabled, false);
+      assert.equal((projectCall!.opts as any)?.location?.directory, "/proj");
+
+      // The mock mutated the shared config object; restore the enabled state and
+      // re-read the pill so the global toggle sees the enabled state again.
+      h.statusPayload.enabled = true;
+      h.statusPayload.config.enabled = true;
+      const pill2 = h.addedPills[0]!.show({}) as {
+        rows: Array<{ id: string; run?: () => void }>;
+      };
+      pill2.rows.find((r) => r.id === "toggle-global")!.run?.();
+      await new Promise((r) => setTimeout(r, 15));
+      const globalCall = [...h.rpcOptsCalls].reverse().find((c) => c.method === "setEnabled");
+      assert.ok(globalCall);
+      assert.equal((globalCall!.args as any).scope, "global");
+      assert.equal((globalCall!.args as any).enabled, false);
+    });
+  });
+
+  it("shows the danger icon state on disabled scope toggles", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      // Disable both scopes before the first status refresh so the bubble renders off.
+      h.statusPayload.enabled = false;
+      h.statusPayload.config.enabled = false;
+      h.statusPayload.projectEnabled = false;
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pill = h.addedPills[0]!.show({}) as {
+        rows: Array<{ id: string; tone?: string; detail?: string }>;
+      };
+      const projectRow = pill.rows.find((r) => r.id === "toggle-project");
+      const globalRow = pill.rows.find((r) => r.id === "toggle-global");
+      assert.ok(projectRow, "bubble still shows the project toggle when disabled");
+      assert.ok(globalRow, "bubble still shows the global toggle when disabled");
+      assert.equal(projectRow!.tone, "danger", "disabled project toggle shows the danger icon");
+      assert.equal(projectRow!.detail, "Off");
+      assert.equal(globalRow!.tone, "danger", "disabled global toggle shows the danger icon");
+      assert.equal(globalRow!.detail, "Off");
+    });
+  });
+
+  it("keeps the project toggle off when only global is enabled", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      // Global enabled, but the project has no own enabled choice (projectEnabled undefined).
+      h.statusPayload.enabled = true;
+      h.statusPayload.config.enabled = true;
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pill = h.addedPills[0]!.show({}) as {
+        rows: Array<{ id: string; label?: string; detail?: string; tone?: string }>;
+      };
+      const projectRow = pill.rows.find((r) => r.id === "toggle-project");
+      const globalRow = pill.rows.find((r) => r.id === "toggle-global");
+      assert.ok(projectRow, "project toggle renders");
+      assert.ok(globalRow, "global toggle renders");
+      assert.equal(globalRow!.detail, "On", "global toggle is on");
+      assert.equal(projectRow!.label, "Enable Leak Guard for this project");
+      assert.equal(projectRow!.detail, "Off", "project toggle stays off when only global is enabled");
+      assert.equal(projectRow!.tone, "danger");
+    });
+  });
+
+  it("promotes the project-management toggle and warns when disabling", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness({ projectConfigCount: 2 });
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      // The master switch lives in the Advanced protection options drawer.
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
+      const drawer = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props.children === "Advanced protection options",
+      );
+      assert.ok(drawer, "advanced drawer toggle renders");
+      (drawer!.props.onClick as () => void)();
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
+      const toggle = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Load project leak-guard.json",
+      );
+      assert.ok(toggle, "Advanced protection options shows the project-management toggle");
+      assert.equal(toggle!.props.checked, true);
+
+      // Project scope tabs are visible while management is on.
+      const folderTabs = h.renderedUi.filter(
+        (c) => c.ui === "Icon" && c.props.name === "folder",
+      );
+      assert.ok(folderTabs.length >= 1, "project scope tab is visible");
+
+      // Turning it off counts existing project configs and warns.
+      (toggle!.props.onChange as (checked: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 15));
+
+      const countCall = h.rpcOptsCalls.find((c) => c.method === "countProjectConfigs");
+      assert.ok(countCall, "disabling counts existing project configs");
+      const dirs = (countCall!.args as { directories?: string[] }).directories ?? [];
+      assert.ok(dirs.includes("/proj"), "count targets the known project directory");
+
+      const warn = h.toasts.find((t) => t.description?.includes("can no longer be managed"));
+      assert.ok(warn, "disabling with existing configs warns");
+      assert.ok(warn!.description?.includes("2 projects"), "warning names the affected count");
+    });
+  });
+
+  it("hides per-project scope tabs when project management is off", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness({ loadProjectConfig: false });
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      h.addedSettingsPages[0]!.render();
+      const folderTabs = h.renderedUi.filter(
+        (c) => c.ui === "Icon" && c.props.name === "folder",
+      );
+      assert.equal(folderTabs.length, 0, "no project scope tabs when management is off");
+
+      // The master switch itself stays reachable so it can be re-enabled.
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
+      const drawer = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props.children === "Advanced protection options",
+      );
+      assert.ok(drawer, "advanced drawer toggle renders");
+      (drawer!.props.onClick as () => void)();
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
+      const toggle = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Load project leak-guard.json",
+      );
+      assert.ok(toggle, "master switch remains available when management is off");
+      assert.equal(toggle!.props.checked, false);
+    });
+  });
+
+  it("hides the bubble's project toggle row when project management is off", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness({ loadProjectConfig: false });
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pill = h.addedPills[0]!.show({}) as {
+        rows: Array<{ id: string }>;
+      };
+      assert.ok(
+        !pill.rows.some((r) => r.id === "toggle-project"),
+        "no project enable/disable row when management is off",
+      );
+      assert.ok(
+        pill.rows.some((r) => r.id === "toggle-global"),
+        "the global enable/disable row stays",
+      );
     });
   });
 
@@ -536,7 +771,7 @@ describe("gui bundle", () => {
       };
 
       // Global tab: a saved field targets the session directory with scope "global".
-      h.addedSettingsPages[0]!.render();
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       const globalEditor = blockedEditor();
       (globalEditor.input.props.onInput as (v: string) => void)("global.example");
       (globalEditor.addButton.props.onClick as () => void)();
@@ -561,11 +796,256 @@ describe("gui bundle", () => {
       assert.equal((projectSave.args as { scope?: string }).scope, "project");
 
       // Global-only RPC stays on the session directory even on a project tab.
-      const freshPill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
-      freshPill.rows.find((r) => r.id === "toggle")!.run?.();
+      // The bubble no longer carries a toggle; the header button is the
+      // remaining global-scope toggle path.
+      const titlebar = h.addedTitlebarItems[0]!() as { run?: () => void };
+      titlebar.run?.();
       await new Promise((r) => setTimeout(r, 10));
       const toggle = lastCall("setEnabled");
       assert.deepEqual(toggle.opts, { location: { directory: "/proj" } });
+    });
+  });
+
+  it("shows combined tool access toggles with a filter on every scope tab", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableTools = [
+        { id: "bash", description: "Run shell commands" },
+        { id: "codesearch" },
+        { id: "mysearch" },
+        { id: "websearch", description: "Search the web" },
+      ];
+      await mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const findSwitch = (label: string) =>
+        h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === label);
+      const findText = (label: string) =>
+        h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === label);
+
+      // Global tab: the combined list has Enabled + Search switches per tool. The
+      // default balanced config treats websearch + codesearch as search, disables nothing.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      const searchToggle = findSwitch("Use websearch for web or code search");
+      assert.ok(searchToggle, "search switch renders on Global tab");
+      assert.equal(searchToggle!.props.checked, true);
+      assert.ok(findSwitch("bash enabled"), "enabled switch renders for every tool");
+      assert.ok(findText("Filter tools"), "filter input renders on Global tab");
+      assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Global tab");
+
+      // The list is alphabetical, not search-first: bash (not a search tool) is
+      // listed before codesearch (search-enabled), which a search-first sort hoists up.
+      const enabledOrder = h.renderedUi
+        .filter(
+          (c) =>
+            c.ui === "Switch" && typeof c.props.label === "string" && (c.props.label as string).endsWith(" enabled"),
+        )
+        .map((c) => c.props.label as string);
+      assert.ok(
+        enabledOrder.indexOf("bash enabled") < enabledOrder.indexOf("codesearch enabled"),
+        "tool list is sorted alphabetically, not search-first",
+      );
+
+      // Toggling search off removes the tool from blockedTools.
+      (searchToggle!.props.onChange as (checked: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(
+        !h.statusPayload.config.websearch.blockedTools.includes("websearch"),
+        "toggled-off search tool is removed from the saved config",
+      );
+      const newSearchToggle = findSwitch("Use mysearch for web or code search")!;
+      assert.equal(newSearchToggle.props.checked, false);
+      (newSearchToggle.props.onChange as (checked: boolean) => void)(true);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(
+        h.statusPayload.config.websearch.blockedTools.includes("mysearch"),
+        "toggled-on search tool is added to the saved config",
+      );
+
+      // Toggling Enabled off disables the tool for the agent.
+      const enabledToggle = findSwitch("bash enabled")!;
+      assert.equal(enabledToggle.props.checked, true);
+      (enabledToggle.props.onChange as (enabled: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(
+        h.statusPayload.config.agents.disabledTools.includes("bash"),
+        "disabled tool is saved to the config",
+      );
+
+      // Redirect limit: an out-of-range Enter saves nothing; a valid value saves.
+      const redirectInput = findText("Maximum redirect hops")!;
+      const savesBefore = h.rpcCalls.filter((m) => m === "updateConfig").length;
+      (redirectInput.props.onInput as (v: string) => void)("99");
+      (redirectInput.props.onSubmit as (v: string) => void)("99");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(
+        h.rpcCalls.filter((m) => m === "updateConfig").length,
+        savesBefore,
+        "out-of-range redirect value is rejected",
+      );
+      assert.equal(h.statusPayload.config.webfetch.maxRedirects, 5, "rejected redirect value is not saved");
+      (redirectInput.props.onInput as (v: string) => void)("10");
+      (redirectInput.props.onSubmit as (v: string) => void)("10");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(h.statusPayload.config.webfetch.maxRedirects, 10, "valid redirect value is saved");
+
+      // Filter narrows the list to matching tools, then clears again.
+      (findText("Filter tools")!.props.onInput as (v: string) => void)("bash");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.ok(findSwitch("bash enabled"), "matching tool still listed after filter");
+      assert.ok(!findSwitch("websearch enabled"), "non-matching tool filtered out");
+      (findText("Filter tools")!.props.onInput as (v: string) => void)("");
+
+      // Project tab: the same combined toggles render.
+      const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
+      pill.rows.find((r) => r.id === "project-settings")!.run?.();
+      await new Promise((r) => setTimeout(r, 15));
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render();
+      assert.ok(findSwitch("Use websearch for web or code search"), "search switch renders on Project tab");
+      assert.ok(findSwitch("bash enabled"), "enabled switch renders on Project tab");
+      assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Project tab");
+    });
+  });
+
+  it("renders individual integration toggles on Global and Project tabs", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.config.integrations = {
+        mode: "allow",
+        allowedIds: [],
+        disabledIds: [],
+        connectDisabledIds: [],
+        disabledConnectMethods: [],
+      };
+      h.statusPayload.globalConfig = {
+        ...h.statusPayload.config,
+        integrations: {
+          mode: "allow",
+          allowedIds: [],
+          disabledIds: [],
+          connectDisabledIds: [],
+          disabledConnectMethods: [],
+        },
+      };
+      h.statusPayload.availableIntegrations = [
+        { id: "mcp_ctx7", name: "context7", source: "mcp" },
+        { id: "github", name: "github" },
+      ];
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Global tab: toggle context7 OFF -> adds to global disabledIds.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      const globalSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Allow integration context7",
+      );
+      assert.ok(globalSwitch, "individual integration toggle renders on Global tab");
+      assert.equal(globalSwitch.props.checked, true);
+      (globalSwitch.props.onChange as (checked: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(h.statusPayload.config.integrations.disabledIds.includes("mcp_ctx7"));
+
+      // Global tab: integration.connect per-integration toggle and connect method toggle work.
+      const connectSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Allow connecting github",
+      );
+      assert.ok(connectSwitch, "per-integration connect toggle renders on Global tab");
+      (connectSwitch.props.onChange as (checked: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(h.statusPayload.config.integrations.connectDisabledIds.includes("github"));
+
+      // Global tab: Connection methods is collapsed by default; expand it and toggle OAuth.
+      assert.equal(
+        h.renderedUi.find(
+          (c) => c.ui === "Switch" && c.props.label === "Allow connect method OAuth sign-in",
+        ),
+        undefined,
+      );
+      const connectMethodsBtn = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props.children === "Connection methods",
+      );
+      assert.ok(connectMethodsBtn, "Connection methods toggle button renders");
+      (connectMethodsBtn.props.onClick as () => void)();
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const oauthMethodSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Allow connect method OAuth sign-in",
+      );
+      assert.ok(oauthMethodSwitch, "connect method toggle renders after expanding");
+      (oauthMethodSwitch.props.onChange as (checked: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(h.statusPayload.config.integrations.disabledConnectMethods.includes("oauth"));
+
+      // Switch to project tab: github (still allowed globally) can be toggled OFF per project.
+      const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
+      pill.rows.find((r) => r.id === "project-settings")!.run?.();
+      await new Promise((r) => setTimeout(r, 15));
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render();
+
+      const projectGithubSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Allow integration github",
+      );
+      assert.ok(projectGithubSwitch, "individual integration toggle renders on Project tab");
+      assert.equal(projectGithubSwitch.props.disabled, false);
+      (projectGithubSwitch.props.onChange as (checked: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 10));
+      const projectSave = [...h.rpcOptsCalls].reverse().find((c) => c.method === "updateConfig");
+      assert.equal((projectSave?.args as { scope?: string })?.scope, "project");
+    });
+  });
+
+  it("shows Modified from preset badge for changed options and renders custom presets on both tabs", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      // Balanced preset has websearch.mode = "block"; change it to "allow" to trigger Modified badge.
+      h.statusPayload.config.preset = "balanced";
+      h.statusPayload.config.websearch.mode = "allow";
+      h.statusPayload.globalConfig = {
+        ...h.statusPayload.config,
+        customPresets: [
+          {
+            id: "custom:team-baseline",
+            name: "Team Baseline",
+            description: "Custom saved protection preset.",
+            config: { ...h.statusPayload.config, preset: "custom:team-baseline" },
+          },
+        ],
+      };
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      const globalTree = JSON.stringify(
+        h.addedSettingsPages[0]!.render({ target: "channel-policies" }),
+      );
+      assert.ok(globalTree.includes("Modified from preset"));
+      assert.ok(globalTree.includes("Team Baseline"));
+      assert.ok(globalTree.includes("Save current as preset"));
+
+      // When config matches the selected preset exactly, Save current as preset is hidden.
+      h.statusPayload.config.websearch.mode = "block";
+      h.statusPayload.globalConfig!.websearch.mode = "block";
+      const unmodifiedTree = JSON.stringify(
+        h.addedSettingsPages[0]!.render({ target: "channel-policies" }),
+      );
+      assert.ok(!unmodifiedTree.includes("Save current as preset"));
+
+      // Switch to project tab: Quick Protection Levels and custom presets are also available.
+      const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
+      pill.rows.find((r) => r.id === "project-settings")!.run?.();
+      await new Promise((r) => setTimeout(r, 15));
+      const projectTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(projectTree.includes("Quick Protection Levels"));
+      assert.ok(projectTree.includes("Team Baseline"));
     });
   });
 });

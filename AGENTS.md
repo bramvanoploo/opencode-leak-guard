@@ -18,14 +18,17 @@ All three plugins MUST maintain the same visual language, page structure, and be
 
 ### 2. Mandatory Page Section Order
 Keep `SettingsPage` in this exact top-to-bottom order (gap `14px`, padding `12px 0`):
-1. **Status Hero (`SettingsCard`)**: `shield` icon, title `Leak Guard`, live `StatusBadge` (`dot: true`), plain subtitle, `Refresh` button, `configError` / `warnings` `CalloutBanner`s, 3-pill `StatPill` strip (`Protection level`, `Secret scanning`, `Config security check`), divided `Enable Leak Guard` switch (`id="leak-guard-enabled"`), and 3 clickable `Quick Protection Levels` preset cards with plain summaries.
+
+Plugins with per-project settings render a **scope tab bar** above everything else: a **Settings & Info** tab (first and default — Display & Controls, the OpenCode Security Suite card, and Links), a **Global** tab, and one tab per known project. Project tabs open with a **project-overrides summary card** (override count badge, project config path, per-setting reset, `Reset all overrides`). The hero (including the per-scope `Enable Leak Guard` toggle) and sections 2–5 render on every tab except Settings & Info; sections 6–8 render on the Settings & Info tab only. The `Enable Leak Guard` toggle is per-scope: on the Global tab it writes `enabled` to only the global config, on a project tab it writes only to that project's config (`enabled` is a legitimate per-project choice and counts as a tracked project override).
+
+1. **Status Hero (`SettingsCard`)**: `shield` icon, title `Leak Guard`, live `StatusBadge` (`dot: true`), plain subtitle, `Refresh` button, `configError` / `warnings` `CalloutBanner`s, 3-pill `StatPill` strip (`Protection level`, `Secret scanning`, `Config security check`), the divided per-scope `Enable Leak Guard` toggle (`id="leak-guard-enabled"`), and 3 clickable `Quick Protection Levels` preset cards with plain summaries.
 2. **Data Leak Rules (`SettingsCard`, `id="channel-policies"`)**: `Web & code search`, `Web page fetching`, `Blocked websites (WebFetch)` (via `RuleListEditor`), `Remote Git links` (plus `Allowed remote Git URLs` when `allowlist`), `External integrations` (plus `Allowed integrations` when `allowlist`), and `Push notifications`.
 3. **AI Privacy & Secret Scanning (`SettingsCard`, `id="ai-privacy"`)**: `Scan outgoing prompts for secrets`, `Local-only AI models` switch, `Approved private AI servers` (when `localOnly`, validated with `isValidLlmEndpointUrl`), and collapsible `Advanced protection options`.
 4. **OpenCode Security Check (`SettingsCard`, `id="security-check"`)**: Live issue-count / `All checks passed` badge, `Apply Hardened Config` button (with tooltip noting the `.bak` backup), and collapsible findings list with severity filter pills and `ctx.ui.TextInput` search.
 5. **Activity Log (`SettingsCard`, collapsible)**: Chevron + `console` icon + `Activity Log` + event count `StatusBadge` + `View log` / `Hide log` button; expands to filter `SegmentedControl`, search `ctx.ui.TextInput`, `Refresh`, `Clear log`, and color-coded log rows.
-6. **Display & Controls (`SettingsCard`)**: `Show prompt bubble` (`id="show-bubble"`), `Show header toggle button` (`id="show-header-button"`), and `Open leak-guard.json`.
-7. **OpenCode Security Suite (`SettingsCard`)**: Companion status cards, `Check Updates`, `Update All`, `Install Both` — must match `opencode-sandbox` and `opencode-mcp-sandbox`.
-8. **Links (`ctx.ui.SettingsSection title="Links"`)**: GitHub, Issues, npm.
+6. **Display & Controls (`SettingsCard`, Settings & Info tab)**: `Show prompt bubble` (`id="show-bubble"`), `Show header toggle button` (`id="show-header-button"`), and `Open leak-guard.json`.
+7. **OpenCode Security Suite (`SettingsCard`, Settings & Info tab)**: Companion status cards, `Check Updates`, `Update All`, `Install Both` — must match `opencode-sandbox` and `opencode-mcp-sandbox`.
+8. **Links (`ctx.ui.SettingsSection title="Links"`, Settings & Info tab)**: GitHub, Issues, npm.
 
 ### 3. Shared Design Tokens & Components (Do Not Drift)
 - Colors (`PALETTE`):
@@ -40,7 +43,10 @@ Keep `SettingsPage` in this exact top-to-bottom order (gap `14px`, padding `12px
 
 ### 4. Repo-Specific Invariants
 - Never remove existing RPC methods, `SettingsPage.entries` IDs, `ComposerPill`, `TitlebarItem`, or `Command` registrations.
+- Suite-wide toggle naming: the enable switch is labelled `Enable Leak Guard`, its off action is `Turn off Leak Guard`, and the off-state badge reads `Disabled` (danger tone) everywhere. The toggle is per-scope: each tab's toggle writes `enabled` to only that scope's config file.
 - Always call `refreshStatus()` and `refreshLogs()` immediately in `setup()` (in addition to reactive/periodic refreshes), and `.unref?.()` any `setInterval` timer so Node test runs exit cleanly.
+- **Never** add `integration.connect` or `integration.use` (`resource: "*"`, `effect: "deny"`) to `RECOMMENDED_DENY_POLICIES` in `src/opencode-audit.ts`. In OpenCode, `integration.use` gates all providers and models supplied by integrations (including configured/local inference servers); writing a blanket `deny *` into `opencode.json` strips every provider (`provider.list` becomes empty) even when Leak Guard is disabled. Integration filtering is handled dynamically at runtime by `integration.transform` in `src/hooks.ts`, which preserves configured inference servers.
+- **Never** add `experimental.tool.auto` or `experimental.permission.save` to `RECOMMENDED_DENY_POLICIES` in `src/opencode-audit.ts` or to presets/settings UI; OpenCode already manages auto-approval via its own Auto-accept permissions toggle.
 - For deeper cross-plugin UI reference and the parity checklist, read `.agents/skills/opencode-security-suite-ui/SKILL.md`.
 
 ## Verification
@@ -49,3 +55,22 @@ Before finishing any change, always run:
 npm run all
 ```
 All type checks (`tsc --noEmit`), builds (`dist/gui-experimental.cjs`), and tests MUST pass.
+
+---
+
+## Review guardrails (external audits)
+
+Before running or acting on an external review/audit (`/ponytail-review`, `/ponytail-audit`, `/caveman-review`, `/code-review`):
+
+1. **Checkpoint first.** Commit the current state to the branch you are reviewing on, with a message that marks it as a pre-review checkpoint, e.g. `before-review: <short state>`. This keeps every state revertible (`git restore` / `git reset`). Never review a tree you cannot get back to.
+2. **These tools are report-only.** They list findings and change no code. The danger is the follow-up "apply the findings" step: check each proposed fix against `documentation/behavior-contract.md` first. If the behavior is a documented deliberate decision, it is **not a bug** — do not change it.
+3. **Stay in scope.** Do not edit sibling plugins or the user's global config from this repo. Keep `src/gui.tsx` parity across the suite.
+4. **Gate.** After any applied change, `npm run all` must pass.
+
+---
+
+## Branch workflow (git)
+
+- `development` is the working branch; `main` is the release branch. **All commits — including pre-review checkpoints — go to `development`, never to `main`.**
+- `main` must never be ahead of `development`, except for a deliberate `development`→`main` merge commit. Before any review, check `git rev-list --left-right --count main...development`; if the **left** number is greater than 0, `main` is ahead — fast-forward `development` to `main` first (`git branch -f development main` when `development` is an ancestor, otherwise `git checkout development && git merge main`).
+- **Never push to `main`.** Merge `development` into `main` only when the user explicitly asks for it.

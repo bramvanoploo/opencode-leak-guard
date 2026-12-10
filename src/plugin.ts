@@ -1,4 +1,5 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { dirname, join } from "node:path";
 
 import { Plugin } from "@opencode/plugin";
 import type { Context as PluginContext } from "@opencode/plugin/promise/plugin";
@@ -15,19 +16,43 @@ import { createPluginUpdateTracker, UPDATE_CHECK_INTERVAL_MS } from "./plugin-up
 import {
   applyPresetToConfig,
   cloneConfig,
+  findPresetByName,
+  getConfigPaths,
+  getLeakGuardProjectEnabled,
   getLeakGuardProjectOverrideKeys,
   getPresetById,
+  isRecord,
+  type CustomPresetDefinition,
   type LeakGuardConfig,
   loadGlobalOnlyLeakGuardConfig,
   loadLeakGuardConfig,
+  makeCustomPresetId,
+  mergeProjectConfigSafely,
   normalizeConfig,
+  parseJsonc,
   resetProjectLeakGuardOverrides,
   saveLeakGuardConfig,
   saveProjectLeakGuardOverrides,
+  toPresetConfigBody,
 } from "./config.js";
+import {
+  areConfiguredInferenceServersEqual,
+  loadConfiguredInferenceServers,
+  type ConfiguredInferenceServers,
+} from "./inference-servers.js";
 import { registerLeakGuardHooks } from "./hooks.js";
-import { applyHardenedOpenCodeConfig, auditOpenCodeConfigs } from "./opencode-audit.js";
-import { LeakGuardRpc, type LeakGuardStatusPayload } from "./rpc.js";
+import {
+  applyHardenedOpenCodeConfig,
+  auditOpenCodeConfigs,
+  reapplyHardenedOpenCodeConfig,
+  revertHardenedOpenCodeConfig,
+} from "./opencode-audit.js";
+import {
+  LeakGuardRpc,
+  type AvailableIntegrationInfo,
+  type LeakGuardStatusPayload,
+  type LeakGuardToolInfo,
+} from "./rpc.js";
 
 export interface LeakGuardPluginDeps {
   env?: NodeJS.ProcessEnv;
@@ -45,7 +70,77 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
       const defaultCwd = ctx.location.directory || process.cwd();
       let loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
       let currentConfig = loaded.config;
+      let configuredInferenceServers: ConfiguredInferenceServers = loadConfiguredInferenceServers(
+        loaded.paths.openCodeGlobalConfigPath,
+        loaded.paths.openCodeProjectConfigPath,
+      );
       let stateQueue: Promise<void> = Promise.resolve();
+      let disposed = false;
+      let seenIntegrations: AvailableIntegrationInfo[] = [];
+
+      const getAvailableIntegrations = async (): Promise<AvailableIntegrationInfo[]> => {
+        const byId = new Map<string, AvailableIntegrationInfo>();
+        for (const item of seenIntegrations) {
+          byId.set(item.id, { ...item });
+        }
+        try {
+          const listed = await ctx.integration?.list?.();
+          if (Array.isArray(listed?.data)) {
+            for (const entry of listed.data) {
+              if (!entry || typeof entry.id !== "string") continue;
+              const existing = byId.get(entry.id);
+              const name =
+                typeof entry.name === "string" && entry.name.trim()
+                  ? entry.name
+                  : existing?.name || entry.id;
+              const source =
+                isRecord(entry.metadata) && typeof entry.metadata.source === "string"
+                  ? entry.metadata.source
+                  : existing?.source;
+              byId.set(entry.id, {
+                id: entry.id,
+                name,
+                ...(source ? { source } : {}),
+              });
+            }
+          }
+        } catch {
+          // Ignore integration.list errors in minimal/mocked contexts.
+        }
+        return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+      };
+
+      // Enumerates the agent's registered tools for the GUI's toggle lists. The
+      // registry transform removes blocked/disabled tools, so union the configured
+      // lists back in: they must stay visible so the user can toggle them again.
+      const collectAvailableTools = async (config: LeakGuardConfig): Promise<LeakGuardToolInfo[]> => {
+        const ids = new Set<string>([...config.websearch.blockedTools, ...config.agents.disabledTools]);
+        const descriptions = new Map<string, string>();
+        try {
+          // Bound the registry enumeration so a slow or hanging tool.list() can never
+          // stall buildStatus (which would leave the GUI without status): on timeout,
+          // fall back to the configured tools only.
+          const listed = await Promise.race([
+            ctx.tool.list(),
+            new Promise<null>((resolve) => {
+              const timer = setTimeout(() => resolve(null), 2000);
+              timer.unref?.();
+            }),
+          ]);
+          if (listed) {
+            for (const tool of listed) {
+              ids.add(tool.id);
+              const firstLine = (tool.description ?? "").split("\n")[0].trim();
+              if (firstLine) descriptions.set(tool.id, firstLine.slice(0, 140));
+            }
+          }
+        } catch {
+          // Ignore tool.list errors in minimal/mocked contexts; offer configured tools only.
+        }
+        return Array.from(ids)
+          .sort()
+          .map((id) => (descriptions.has(id) ? { id, description: descriptions.get(id)! } : { id }));
+      };
 
       const runSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
         const result = stateQueue.then(fn);
@@ -88,6 +183,11 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         const projectOverrideKeys = globalConfig.loadProjectConfig
           ? getLeakGuardProjectOverrideKeys(loaded.paths.projectConfigPath, globalConfig)
           : [];
+        const projectEnabled = globalConfig.loadProjectConfig
+          ? getLeakGuardProjectEnabled(loaded.paths.projectConfigPath)
+          : undefined;
+        const availableIntegrations = await getAvailableIntegrations();
+        const availableTools = await collectAvailableTools(currentConfig);
         return {
           enabled: currentConfig.enabled,
           configPath: loaded.paths.globalConfigPath,
@@ -99,6 +199,13 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           config: cloneConfig(currentConfig),
           globalConfig: cloneConfig(globalConfig),
           projectOverrideKeys,
+          ...(projectEnabled !== undefined ? { projectEnabled } : {}),
+          configuredInferenceServers: {
+            providerIds: [...configuredInferenceServers.providerIds],
+            baseUrls: [...configuredInferenceServers.baseUrls],
+          },
+          availableIntegrations,
+          availableTools,
           audit,
           companions,
           selfUpdate,
@@ -141,6 +248,51 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           })
           .join("|");
 
+      const openCodeConfigStamp = (): string => {
+        const paths = getConfigPaths(defaultCwd, env);
+        const candidates = [
+          join(dirname(paths.openCodeGlobalConfigPath), "opencode.json"),
+          join(dirname(paths.openCodeGlobalConfigPath), "opencode.jsonc"),
+          join(dirname(paths.openCodeProjectConfigPath), "opencode.json"),
+          join(dirname(paths.openCodeProjectConfigPath), "opencode.jsonc"),
+        ];
+        return candidates
+          .map((path) => {
+            try {
+              return String(statSync(path).mtimeMs);
+            } catch {
+              return "-1";
+            }
+          })
+          .join("|");
+      };
+      let lastOpenCodeStamp: string | null = openCodeConfigStamp();
+
+      const refreshConfiguredInferenceServers = async (triggerReload: boolean): Promise<boolean> => {
+        const paths = getConfigPaths(defaultCwd, env);
+        loaded = {
+          ...loaded,
+          paths: {
+            ...loaded.paths,
+            openCodeGlobalConfigPath: paths.openCodeGlobalConfigPath,
+            openCodeProjectConfigPath: paths.openCodeProjectConfigPath,
+          },
+        };
+        const nextServers = loadConfiguredInferenceServers(
+          paths.openCodeGlobalConfigPath,
+          paths.openCodeProjectConfigPath,
+        );
+        lastOpenCodeStamp = openCodeConfigStamp();
+        if (areConfiguredInferenceServersEqual(configuredInferenceServers, nextServers)) {
+          return false;
+        }
+        configuredInferenceServers = nextServers;
+        if (triggerReload && !disposed) {
+          await reloadAll();
+        }
+        return true;
+      };
+
       // Shared path for RPC-driven config changes: save, re-apply transforms, and
       // refresh the mtime stamp so the next status() poll does not treat our own
       // save as an out-of-band edit and reload a second time.
@@ -153,7 +305,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         if (scope === "project") {
           const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
           if (!globalCfg.loadProjectConfig) {
-            // Project containment is off — a project file would never be read,
+            // Per-project config loading is off — a project file would never be read,
             // so refuse instead of writing one and claiming success.
             return { wrote: false, warnings, disabled: true };
           }
@@ -205,6 +357,10 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         getOpenCodeGlobalPath: () => loaded.paths.openCodeGlobalConfigPath,
         getOpenCodeProjectPath: () => loaded.paths.openCodeProjectConfigPath,
         getGlobalConfigPath: () => loaded.paths.globalConfigPath,
+        getConfiguredInferenceServers: () => configuredInferenceServers,
+        onIntegrationsSeen: (items) => {
+          seenIntegrations = items.map((item) => ({ id: item.id, name: item.name }));
+        },
         reloadAll,
         notify,
       });
@@ -213,33 +369,140 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         void notify(loaded.configError, "error");
       }
 
+      // Watch opencode.json / opencode.jsonc changes via OpenCode config.updated events
+      // and filesystem watchers so newly added or updated inference servers stay accessible.
+      const openCodeWatchers: FSWatcher[] = [];
+      let openCodeWatchDebounce: ReturnType<typeof setTimeout> | undefined;
+      const scheduleInferenceRefresh = () => {
+        if (disposed) return;
+        if (openCodeWatchDebounce) clearTimeout(openCodeWatchDebounce);
+        openCodeWatchDebounce = setTimeout(() => {
+          openCodeWatchDebounce = undefined;
+          if (!disposed) {
+            void runSerialized(() => refreshConfiguredInferenceServers(true)).catch(() => {});
+          }
+        }, 100);
+        openCodeWatchDebounce.unref?.();
+      };
+
+      const watchedDirs = new Set([
+        dirname(loaded.paths.openCodeGlobalConfigPath),
+        dirname(loaded.paths.openCodeProjectConfigPath),
+      ]);
+      for (const dir of watchedDirs) {
+        if (!existsSync(dir)) continue;
+        try {
+          const watcher = watch(dir, (_eventType, filename) => {
+            if (
+              filename === undefined ||
+              filename === null ||
+              filename === "opencode.json" ||
+              filename === "opencode.jsonc"
+            ) {
+              scheduleInferenceRefresh();
+            }
+          });
+          watcher.unref?.();
+          openCodeWatchers.push(watcher);
+        } catch {
+          // Ignore watch errors on unsupported filesystems/directories.
+        }
+      }
+
+      if (typeof ctx.event?.subscribe === "function") {
+        void (async () => {
+          try {
+            for await (const event of ctx.event.subscribe({ types: ["config.updated"] })) {
+              if (disposed) break;
+              if (event?.type === "config.updated") {
+                await runSerialized(() => refreshConfiguredInferenceServers(true));
+              }
+            }
+          } catch {
+            // Ignore subscription errors or teardown cancellation.
+          }
+        })();
+      }
+
       const handlers = {
         async status() {
           loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
           currentConfig = loaded.config;
           const stamp = configStamp();
-          if (lastConfigStamp !== null && stamp !== lastConfigStamp) {
+          const nextOpenCodeStamp = openCodeConfigStamp();
+          const openCodeChanged =
+            lastOpenCodeStamp !== null && nextOpenCodeStamp !== lastOpenCodeStamp;
+          if (openCodeChanged) {
+            await refreshConfiguredInferenceServers(false);
+          }
+          if ((lastConfigStamp !== null && stamp !== lastConfigStamp) || openCodeChanged) {
             await reloadAll();
           }
           lastConfigStamp = stamp;
+          lastOpenCodeStamp = nextOpenCodeStamp;
           return await buildStatus();
         },
         async setEnabled(input: unknown) {
-          const { enabled } = input as { enabled: boolean };
-          const next = cloneConfig(loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options));
+          const { enabled, scope } = input as { enabled: boolean; scope?: "global" | "project" };
+          const targetScope = scope === "project" ? "project" : "global";
+          const hadProjectConfig = existsSync(loaded.paths.projectConfigPath);
+          const applyDefaultLockdown = targetScope === "project" && enabled && !hadProjectConfig;
+          const base = cloneConfig(baseForScope(targetScope));
+          const next = applyDefaultLockdown
+            ? (applyPresetToConfig(base, "lockdown") ?? base)
+            : base;
           next.enabled = enabled;
-          await persistConfig(next);
+          const result = await persistConfig(next, targetScope);
+          if (result.disabled) {
+            return {
+              ok: false,
+              message: "Project overrides not saved — project config loading is disabled globally.",
+              status: await buildStatus(),
+            };
+          }
+
+          // Keep opencode.json in sync with the master switch: OFF restores the
+          // pre-hardening original (only when untouched), ON re-applies hardening.
+          // Global scope only — a project's own on/off choice must not re-harden
+          // or revert the global opencode.json.
+          let note = "";
+          if (targetScope === "global") {
+            if (enabled) {
+              const hardening = reapplyHardenedOpenCodeConfig(
+                loaded.paths.openCodeGlobalConfigPath,
+                loaded.paths.openCodeProjectConfigPath,
+              );
+              if (hardening.reapplied) {
+                note = " opencode.json hardening re-applied. Restart OpenCode to apply static config keys.";
+              }
+            } else {
+              const hardening = revertHardenedOpenCodeConfig(
+                loaded.paths.openCodeGlobalConfigPath,
+                loaded.paths.openCodeProjectConfigPath,
+              );
+              if (hardening.reverted) {
+                note = " opencode.json changes reverted. Restart OpenCode to apply.";
+              }
+            }
+          }
+
+          const suffix = targetScope === "project" ? " for this project" : "";
+          const presetNote = applyDefaultLockdown ? " Maximum Lockdown preset applied." : "";
           return {
             ok: true,
-            message: enabled ? "Leak Guard enabled." : "Leak Guard paused.",
+            message: enabled
+              ? `Leak Guard enabled${suffix}.${presetNote}${note}`
+              : `Leak Guard turned off${suffix}.${note}`,
             status: await buildStatus(),
           };
         },
         async applyPreset(input: unknown) {
           const { preset, scope } = input as { preset: string; scope?: "global" | "project" };
           const targetScope = scope === "project" ? "project" : "global";
-          const def = getPresetById(preset);
-          const next = applyPresetToConfig(baseForScope(targetScope), preset);
+          const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
+          const customPresets = globalCfg.customPresets ?? [];
+          const def = getPresetById(preset, customPresets);
+          const next = applyPresetToConfig(baseForScope(targetScope), preset, customPresets);
           if (!def || !next) {
             return { ok: false, message: `Unknown preset: ${preset}`, status: await buildStatus() };
           }
@@ -253,8 +516,124 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
                   ? "Project preset not applied — project config loading is disabled globally."
                   : result.wrote
                     ? `Applied "${def.name}" preset to project.${suffix}`
-                    : `No project changes saved — presets can only match or tighten global protection.${suffix}`
+                    : `No project changes saved — the project already uses these settings.${suffix}`
                 : `Applied "${def.name}" preset.${suffix}`,
+            status: await buildStatus(),
+          };
+        },
+        async saveCustomPreset(input: unknown) {
+          const { name: rawName, config, scope } = (input ?? {}) as {
+            name?: unknown;
+            config?: unknown;
+            scope?: "global" | "project";
+          };
+          const name = typeof rawName === "string" ? rawName.trim() : "";
+          if (!name) {
+            return {
+              ok: false,
+              message: "Preset name is required.",
+              status: await buildStatus(),
+            };
+          }
+          const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
+          const existingCustom = globalCfg.customPresets ?? [];
+          if (findPresetByName(name, existingCustom)) {
+            return {
+              ok: false,
+              message: `A preset named "${name}" already exists.`,
+              status: await buildStatus(),
+            };
+          }
+          const targetScope = scope === "project" ? "project" : "global";
+          const sourceConfig =
+            config !== undefined
+              ? normalizeConfig(config, baseForScope(targetScope))
+              : cloneConfig(baseForScope(targetScope));
+          const baseId = makeCustomPresetId(name);
+          let id = baseId;
+          let suffix = 2;
+          while (getPresetById(id, existingCustom)) {
+            id = `${baseId}-${suffix++}`;
+          }
+          const newPreset: CustomPresetDefinition = {
+            id,
+            name,
+            description: "Custom saved protection preset.",
+            config: toPresetConfigBody({ ...sourceConfig, preset: id }),
+          };
+          const nextGlobal = cloneConfig(globalCfg);
+          nextGlobal.customPresets = [...existingCustom, newPreset];
+          if (targetScope === "global") {
+            nextGlobal.preset = id;
+          }
+          await persistConfig(nextGlobal, "global");
+          loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+          currentConfig = loaded.config;
+          return {
+            ok: true,
+            message: `Saved custom preset "${name}".`,
+            status: await buildStatus(),
+          };
+        },
+        async deleteCustomPreset(input: unknown) {
+          const { id, directories } = (input ?? {}) as { id?: unknown; directories?: unknown };
+          const targetId = typeof id === "string" ? id.trim() : "";
+          const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
+          const existingCustom = globalCfg.customPresets ?? [];
+          const target = existingCustom.find((p) => p.id === targetId);
+          if (!target) {
+            return {
+              ok: false,
+              message: "Custom preset not found.",
+              status: await buildStatus(),
+            };
+          }
+          const remainingCustom = existingCustom.filter((p) => p.id !== targetId);
+          let nextGlobal = cloneConfig(globalCfg);
+          nextGlobal.customPresets = remainingCustom;
+          if (nextGlobal.preset === targetId) {
+            nextGlobal = applyPresetToConfig(nextGlobal, "lockdown", remainingCustom) ?? nextGlobal;
+          }
+          await persistConfig(nextGlobal, "global");
+
+          const candidateDirs = new Set<string>([defaultCwd]);
+          if (Array.isArray(directories)) {
+            for (const dir of directories) {
+              if (typeof dir === "string" && dir.trim()) candidateDirs.add(dir);
+            }
+          }
+          const targetBody = JSON.stringify({ ...target.config, enabled: true, preset: "" });
+          for (const dir of candidateDirs) {
+            try {
+              const projPath = getConfigPaths(dir, env).projectConfigPath;
+              if (!existsSync(projPath)) continue;
+              const raw = parseJsonc(readFileSync(projPath, "utf8"));
+              if (!isRecord(raw)) continue;
+              const mergedProj = mergeProjectConfigSafely(globalCfg, raw);
+              const projBody = JSON.stringify({
+                ...toPresetConfigBody(mergedProj),
+                enabled: true,
+                preset: "",
+              });
+              if (raw.preset === targetId || projBody === targetBody) {
+                const lockdownProj = applyPresetToConfig(mergedProj, "lockdown", remainingCustom);
+                if (lockdownProj) {
+                  lockdownProj.enabled = mergedProj.enabled;
+                  saveProjectLeakGuardOverrides(projPath, lockdownProj, nextGlobal);
+                }
+              }
+            } catch {
+              // Skip unreadable project configs.
+            }
+          }
+
+          loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+          currentConfig = loaded.config;
+          lastConfigStamp = configStamp();
+          await reloadAll();
+          return {
+            ok: true,
+            message: `Deleted custom preset "${target.name}".`,
             status: await buildStatus(),
           };
         },
@@ -298,7 +677,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
                   ? "Project overrides not saved — project config loading is disabled globally."
                   : result.wrote
                     ? `Saved project Leak Guard overrides.${suffix}`
-                    : `No project changes saved — project settings can only match or tighten global protection.${suffix}`
+                    : `No project changes saved — the project settings already match the global configuration.${suffix}`
                 : "Saved Leak Guard configuration.",
             status: await buildStatus(),
           };
@@ -357,6 +736,21 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           clearAuditLogs(loaded.paths.auditLogPath);
           return { ok: true, message: "Cleared Leak Guard activity log." };
         },
+        async countProjectConfigs(input: unknown) {
+          const data = isRecord(input) ? input : {};
+          const directories = Array.isArray(data.directories)
+            ? data.directories.filter((dir): dir is string => typeof dir === "string")
+            : [];
+          let count = 0;
+          for (const dir of directories) {
+            try {
+              if (existsSync(getConfigPaths(dir, env).projectConfigPath)) count++;
+            } catch {
+              // Skip directories that cannot be read.
+            }
+          }
+          return { count };
+        },
       };
 
       // Wrap every handler once, at registration: all RPC methods share one queue,
@@ -377,7 +771,16 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
       );
 
       return async () => {
+        disposed = true;
         clearInterval(updateTimer);
+        if (openCodeWatchDebounce) clearTimeout(openCodeWatchDebounce);
+        for (const watcher of openCodeWatchers) {
+          try {
+            watcher.close();
+          } catch {
+            // Ignore watcher close errors.
+          }
+        }
         const reg = rpcReg as { unregister?: () => Promise<void> | void } | undefined;
         await reg?.unregister?.();
         for (const registration of hookRegistrations) {

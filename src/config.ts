@@ -12,12 +12,21 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export type PresetId = "lockdown" | "balanced" | "audit-only";
+export type BuiltinPresetId = "lockdown" | "balanced" | "audit-only";
+export type PresetId = BuiltinPresetId | (string & {});
 
 export type WebSearchMode = "block" | "prompt" | "allow";
 export type WebFetchMode = "redirect-guard" | "block" | "allow";
 export type ReferencesMode = "block-remote" | "allowlist" | "allow";
 export type IntegrationsMode = "block" | "allowlist" | "allow";
+export type IntegrationConnectMethodType = "oauth" | "key" | "command" | "external" | "env";
+export const INTEGRATION_CONNECT_METHODS: readonly IntegrationConnectMethodType[] = [
+  "oauth",
+  "key",
+  "command",
+  "external",
+  "env",
+] as const;
 export type SkillsMode = "allow" | "allowlist" | "block";
 export type PushMode = "block" | "redact" | "allow";
 export type SecretScanMode = "block" | "redact" | "off";
@@ -28,6 +37,7 @@ export interface LeakGuardConfig {
   showBubble: boolean;
   showHeaderButton: boolean;
   loadProjectConfig: boolean;
+  customPresets?: CustomPresetDefinition[];
   websearch: {
     mode: WebSearchMode;
     blockedTools: string[];
@@ -46,6 +56,9 @@ export interface LeakGuardConfig {
   integrations: {
     mode: IntegrationsMode;
     allowedIds: string[];
+    disabledIds: string[];
+    connectDisabledIds: string[];
+    disabledConnectMethods: IntegrationConnectMethodType[];
   };
   skills: {
     mode: SkillsMode;
@@ -66,11 +79,23 @@ export interface LeakGuardConfig {
   };
 }
 
+export type PresetConfigBody = Omit<
+  LeakGuardConfig,
+  "showBubble" | "showHeaderButton" | "loadProjectConfig" | "customPresets"
+>;
+
 export interface PresetDefinition {
   id: PresetId;
   name: string;
   description: string;
-  config: Omit<LeakGuardConfig, "showBubble" | "showHeaderButton" | "loadProjectConfig">;
+  config: PresetConfigBody;
+}
+
+export interface CustomPresetDefinition {
+  id: string;
+  name: string;
+  description?: string;
+  config: PresetConfigBody;
 }
 
 export interface ConfigPaths {
@@ -120,6 +145,9 @@ export const PRESETS: readonly PresetDefinition[] = [
       integrations: {
         mode: "block",
         allowedIds: [],
+        disabledIds: [],
+        connectDisabledIds: [],
+        disabledConnectMethods: [],
       },
       skills: {
         mode: "allow",
@@ -166,9 +194,12 @@ export const PRESETS: readonly PresetDefinition[] = [
       integrations: {
         mode: "block",
         allowedIds: [],
+        disabledIds: [],
+        connectDisabledIds: [],
+        disabledConnectMethods: [...INTEGRATION_CONNECT_METHODS],
       },
       skills: {
-        mode: "allowlist",
+        mode: "block",
         allowedIds: [],
       },
       agents: {
@@ -212,6 +243,9 @@ export const PRESETS: readonly PresetDefinition[] = [
       integrations: {
         mode: "allow",
         allowedIds: [],
+        disabledIds: [],
+        connectDisabledIds: [],
+        disabledConnectMethods: [],
       },
       skills: {
         mode: "allow",
@@ -238,8 +272,45 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function getPresetById(id: string): PresetDefinition | undefined {
-  return PRESETS.find((preset) => preset.id === id);
+export function getPresetById(
+  id: string,
+  customPresets: readonly CustomPresetDefinition[] = [],
+): PresetDefinition | CustomPresetDefinition | undefined {
+  return (
+    PRESETS.find((preset) => preset.id === id) ??
+    customPresets.find((preset) => preset.id === id)
+  );
+}
+
+export function findPresetByName(
+  name: string,
+  customPresets: readonly CustomPresetDefinition[] = [],
+): PresetDefinition | CustomPresetDefinition | undefined {
+  const normalized = name.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return (
+    PRESETS.find(
+      (preset) =>
+        preset.name.trim().toLowerCase() === normalized ||
+        preset.id.toLowerCase() === normalized,
+    ) ??
+    customPresets.find((preset) => preset.name.trim().toLowerCase() === normalized)
+  );
+}
+
+export function makeCustomPresetId(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `custom:${slug || "preset"}`;
+}
+
+export function toPresetConfigBody(config: LeakGuardConfig): PresetConfigBody {
+  const cloned = cloneConfig(config);
+  const { showBubble: _b, showHeaderButton: _h, loadProjectConfig: _l, customPresets: _c, ...body } = cloned;
+  return body;
 }
 
 export function createDefaultConfig(): LeakGuardConfig {
@@ -249,6 +320,7 @@ export function createDefaultConfig(): LeakGuardConfig {
     showBubble: true,
     showHeaderButton: true,
     loadProjectConfig: true,
+    customPresets: [],
   });
 }
 
@@ -259,6 +331,21 @@ export function cloneConfig(config: LeakGuardConfig): LeakGuardConfig {
     showBubble: config.showBubble,
     showHeaderButton: config.showHeaderButton,
     loadProjectConfig: config.loadProjectConfig,
+    ...(config.customPresets && config.customPresets.length > 0
+      ? {
+          customPresets: config.customPresets.map((p) => ({
+            id: p.id,
+            name: p.name,
+            ...(p.description !== undefined ? { description: p.description } : {}),
+            config: toPresetConfigBody({
+              ...p.config,
+              showBubble: config.showBubble,
+              showHeaderButton: config.showHeaderButton,
+              loadProjectConfig: config.loadProjectConfig,
+            }),
+          })),
+        }
+      : {}),
     websearch: {
       mode: config.websearch.mode,
       blockedTools: [...config.websearch.blockedTools],
@@ -277,6 +364,9 @@ export function cloneConfig(config: LeakGuardConfig): LeakGuardConfig {
     integrations: {
       mode: config.integrations.mode,
       allowedIds: [...config.integrations.allowedIds],
+      disabledIds: [...config.integrations.disabledIds],
+      connectDisabledIds: [...config.integrations.connectDisabledIds],
+      disabledConnectMethods: [...config.integrations.disabledConnectMethods],
     },
     skills: {
       mode: config.skills.mode,
@@ -298,15 +388,21 @@ export function cloneConfig(config: LeakGuardConfig): LeakGuardConfig {
   };
 }
 
-export function applyPresetToConfig(current: LeakGuardConfig, presetId: string): LeakGuardConfig | null {
-  const def = getPresetById(presetId);
+export function applyPresetToConfig(
+  current: LeakGuardConfig,
+  presetId: string,
+  customPresets: readonly CustomPresetDefinition[] = current.customPresets ?? [],
+): LeakGuardConfig | null {
+  const def = getPresetById(presetId, customPresets);
   if (!def) return null;
   return {
     ...cloneConfig(current),
     ...def.config,
+    preset: def.id,
     showBubble: current.showBubble,
     showHeaderButton: current.showHeaderButton,
     loadProjectConfig: current.loadProjectConfig,
+    ...(current.customPresets ? { customPresets: cloneConfig(current).customPresets } : {}),
   };
 }
 
@@ -445,7 +541,45 @@ export function normalizeConfig(raw: unknown, base: LeakGuardConfig = createDefa
   if (typeof raw.showBubble === "boolean") next.showBubble = raw.showBubble;
   if (typeof raw.showHeaderButton === "boolean") next.showHeaderButton = raw.showHeaderButton;
   if (typeof raw.loadProjectConfig === "boolean") next.loadProjectConfig = raw.loadProjectConfig;
-  if (typeof raw.preset === "string" && getPresetById(raw.preset)) {
+
+  if (Array.isArray(raw.customPresets)) {
+    const seenNames = new Set<string>();
+    const normalizedPresets: CustomPresetDefinition[] = [];
+    for (const entry of raw.customPresets) {
+      if (!isRecord(entry) || typeof entry.name !== "string") continue;
+      const name = entry.name.trim();
+      const key = name.toLowerCase();
+      if (!name || seenNames.has(key)) continue;
+      if (PRESETS.some((p) => p.name.trim().toLowerCase() === key || p.id.toLowerCase() === key)) {
+        continue;
+      }
+      seenNames.add(key);
+      const id =
+        typeof entry.id === "string" && entry.id.trim()
+          ? entry.id.trim()
+          : makeCustomPresetId(name);
+      const bodyConfig = normalizeConfig(isRecord(entry.config) ? entry.config : {}, {
+        ...createDefaultConfig(),
+        customPresets: [],
+      });
+      bodyConfig.preset = id;
+      normalizedPresets.push({
+        id,
+        name,
+        ...(typeof entry.description === "string" && entry.description.trim()
+          ? { description: entry.description.trim() }
+          : {}),
+        config: toPresetConfigBody(bodyConfig),
+      });
+    }
+    if (normalizedPresets.length > 0) {
+      next.customPresets = normalizedPresets;
+    } else {
+      delete next.customPresets;
+    }
+  }
+
+  if (typeof raw.preset === "string" && getPresetById(raw.preset, next.customPresets)) {
     next.preset = raw.preset as PresetId;
   }
 
@@ -491,6 +625,17 @@ export function normalizeConfig(raw: unknown, base: LeakGuardConfig = createDefa
       next.integrations.mode,
     );
     next.integrations.allowedIds = asStringArray(raw.integrations.allowedIds, next.integrations.allowedIds);
+    next.integrations.disabledIds = asStringArray(raw.integrations.disabledIds, next.integrations.disabledIds);
+    next.integrations.connectDisabledIds = asStringArray(
+      raw.integrations.connectDisabledIds,
+      next.integrations.connectDisabledIds,
+    );
+    next.integrations.disabledConnectMethods = asStringArray(
+      raw.integrations.disabledConnectMethods,
+      next.integrations.disabledConnectMethods,
+    ).filter((m): m is IntegrationConnectMethodType =>
+      (INTEGRATION_CONNECT_METHODS as readonly string[]).includes(m),
+    );
   }
 
   if (isRecord(raw.skills)) {
@@ -529,49 +674,6 @@ export function normalizeConfig(raw: unknown, base: LeakGuardConfig = createDefa
   return next;
 }
 
-const WEBSEARCH_RANK: Record<WebSearchMode, number> = { allow: 0, prompt: 1, block: 2 };
-const WEBFETCH_RANK: Record<WebFetchMode, number> = { allow: 0, "redirect-guard": 1, block: 2 };
-const REFERENCES_RANK: Record<ReferencesMode, number> = { allow: 0, allowlist: 1, "block-remote": 2 };
-const INTEGRATIONS_RANK: Record<IntegrationsMode, number> = { allow: 0, allowlist: 1, block: 2 };
-const SKILLS_RANK: Record<SkillsMode, number> = { allow: 0, allowlist: 1, block: 2 };
-const PUSH_RANK: Record<PushMode, number> = { allow: 0, redact: 1, block: 2 };
-const SECRET_RANK: Record<SecretScanMode, number> = { off: 0, redact: 1, block: 2 };
-
-function dedupe(items: readonly string[]): string[] {
-  return [...new Set(items)];
-}
-
-function mergeStrictestMode<T extends string>(
-  globalMode: T,
-  projectMode: T,
-  rank: Record<T, number>,
-  keyName: string,
-  warnings: string[],
-): T {
-  if (rank[projectMode] < rank[globalMode]) {
-    warnings.push(`Project leak-guard.json cannot weaken global ${keyName}.`);
-    return globalMode;
-  }
-  return projectMode;
-}
-
-/** Keys only the global config may set; project files carrying them are dropped at merge. */
-const PROJECT_GLOBAL_ONLY_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
-  webfetch: new Set(["allowedDomains"]),
-  references: new Set(["allowedUrls"]),
-  integrations: new Set(["allowedIds"]),
-  skills: new Set(["allowedIds"]),
-  llmGuard: new Set(["allowedBaseUrls", "allowedProviders"]),
-};
-
-/** Arrays merged as global+project unions; project saves keep only the entries the project adds. */
-const PROJECT_UNION_ARRAY_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
-  websearch: new Set(["blockedTools"]),
-  webfetch: new Set(["deniedDomains"]),
-  agents: new Set(["disabledTools"]),
-  llmGuard: new Set(["customPatterns"]),
-};
-
 const PROJECT_OVERRIDE_SECTIONS = [
   "websearch",
   "webfetch",
@@ -584,119 +686,15 @@ const PROJECT_OVERRIDE_SECTIONS = [
 ] as const;
 
 /**
- * Merges a project-level config onto the global config without allowing
- * a project repository to weaken global containment rules.
+ * Merges a project-level config onto the global config. Every option the
+ * project sets wins; options it leaves unset fall back to the global value.
  */
 export function mergeProjectConfigSafely(
   globalCfg: LeakGuardConfig,
   projectRaw: unknown,
-  warnings: string[] = [],
+  _warnings: string[] = [],
 ): LeakGuardConfig {
-  const merged = cloneConfig(globalCfg);
-  if (!isRecord(projectRaw)) return merged;
-
-  const project = normalizeConfig(projectRaw, globalCfg);
-
-  // Allow-lists are global-only; the merge drops project values, so warn
-  // instead of failing silently.
-  for (const [section, blockedKeys] of Object.entries(PROJECT_GLOBAL_ONLY_SECTION_KEYS)) {
-    const sectionRaw = (projectRaw as Record<string, unknown>)[section];
-    for (const key of blockedKeys) {
-      const value = isRecord(sectionRaw) ? sectionRaw[key] : undefined;
-      if (Array.isArray(value) && value.length > 0) {
-        warnings.push(
-          `Project leak-guard.json cannot set ${section}.${key}; allow-lists are controlled by the global config only.`,
-        );
-      }
-    }
-  }
-
-  if (globalCfg.enabled && project.enabled === false) {
-    warnings.push("Project leak-guard.json cannot disable Leak Guard when enabled globally.");
-  }
-
-  merged.websearch.mode = mergeStrictestMode(
-    globalCfg.websearch.mode,
-    project.websearch.mode,
-    WEBSEARCH_RANK,
-    "websearch.mode",
-    warnings,
-  );
-  merged.websearch.blockedTools = dedupe([
-    ...globalCfg.websearch.blockedTools,
-    ...project.websearch.blockedTools,
-  ]);
-
-  merged.webfetch.mode = mergeStrictestMode(
-    globalCfg.webfetch.mode,
-    project.webfetch.mode,
-    WEBFETCH_RANK,
-    "webfetch.mode",
-    warnings,
-  );
-  if (globalCfg.webfetch.blockPrivateIps && !project.webfetch.blockPrivateIps) {
-    warnings.push("Project leak-guard.json cannot disable webfetch.blockPrivateIps.");
-  } else {
-    merged.webfetch.blockPrivateIps = project.webfetch.blockPrivateIps;
-  }
-  merged.webfetch.deniedDomains = dedupe([
-    ...globalCfg.webfetch.deniedDomains,
-    ...project.webfetch.deniedDomains,
-  ]);
-  merged.webfetch.maxRedirects = Math.min(globalCfg.webfetch.maxRedirects, project.webfetch.maxRedirects);
-
-  merged.references.mode = mergeStrictestMode(
-    globalCfg.references.mode,
-    project.references.mode,
-    REFERENCES_RANK,
-    "references.mode",
-    warnings,
-  );
-  merged.integrations.mode = mergeStrictestMode(
-    globalCfg.integrations.mode,
-    project.integrations.mode,
-    INTEGRATIONS_RANK,
-    "integrations.mode",
-    warnings,
-  );
-  merged.skills.mode = mergeStrictestMode(
-    globalCfg.skills.mode,
-    project.skills.mode,
-    SKILLS_RANK,
-    "skills.mode",
-    warnings,
-  );
-
-  merged.agents.disabledTools = dedupe([
-    ...globalCfg.agents.disabledTools,
-    ...project.agents.disabledTools,
-  ]);
-
-  merged.push.mode = mergeStrictestMode(
-    globalCfg.push.mode,
-    project.push.mode,
-    PUSH_RANK,
-    "push.mode",
-    warnings,
-  );
-  merged.llmGuard.secretScan = mergeStrictestMode(
-    globalCfg.llmGuard.secretScan,
-    project.llmGuard.secretScan,
-    SECRET_RANK,
-    "llmGuard.secretScan",
-    warnings,
-  );
-  if (globalCfg.llmGuard.localOnly && !project.llmGuard.localOnly) {
-    warnings.push("Project leak-guard.json cannot disable llmGuard.localOnly.");
-  } else {
-    merged.llmGuard.localOnly = project.llmGuard.localOnly;
-  }
-  merged.llmGuard.customPatterns = dedupe([
-    ...globalCfg.llmGuard.customPatterns,
-    ...project.llmGuard.customPatterns,
-  ]);
-
-  return merged;
+  return normalizeConfig(projectRaw, globalCfg);
 }
 
 export interface LoadedLeakGuardConfig {
@@ -806,28 +804,9 @@ export function loadGlobalOnlyLeakGuardConfig(
 }
 
 /**
- * Drops keys only the global config may set. Settings-UI drafts carry the
- * global values through unchanged; stripping them keeps the merge from warning
- * about values the project never actually changes.
- */
-function withoutGlobalOnlyKeys(config: LeakGuardConfig): Record<string, unknown> {
-  const raw: Record<string, unknown> = {};
-  for (const [section, value] of Object.entries(config)) {
-    if (!isRecord(value)) continue; // top-level scalars are all global-only
-    const blocked = PROJECT_GLOBAL_ONLY_SECTION_KEYS[section];
-    const secOut: Record<string, unknown> = {};
-    for (const [key, v] of Object.entries(value)) {
-      if (!blocked?.has(key)) secOut[key] = v;
-    }
-    if (Object.keys(secOut).length > 0) raw[section] = secOut;
-  }
-  return raw;
-}
-
-/**
  * Effective project overrides: the merged config's per-section deltas against
- * the global config. Union arrays contribute only the entries the project adds,
- * so saving the delta never bakes global entries into the project file.
+ * the global config. Every differing key is recorded wholesale, so the saved
+ * project file faithfully mirrors the project's choices.
  */
 function effectiveProjectOverrides(
   globalNorm: LeakGuardConfig,
@@ -837,13 +816,9 @@ function effectiveProjectOverrides(
   for (const section of PROJECT_OVERRIDE_SECTIONS) {
     const mergedSec = merged[section] as unknown as Record<string, unknown>;
     const globSec = globalNorm[section] as unknown as Record<string, unknown>;
-    const unionKeys = PROJECT_UNION_ARRAY_KEYS[section];
     const secOut: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(mergedSec)) {
-      if (unionKeys?.has(key) && Array.isArray(val)) {
-        const added = val.filter((x) => !(globSec[key] as unknown[]).includes(x));
-        if (added.length > 0) secOut[key] = added;
-      } else if (JSON.stringify(val) !== JSON.stringify(globSec[key])) {
+      if (JSON.stringify(val) !== JSON.stringify(globSec[key])) {
         secOut[key] = val;
       }
     }
@@ -863,12 +838,28 @@ export function getLeakGuardProjectOverrideKeys(
     const globalNorm = normalizeConfig(globalConfig);
     const merged = mergeProjectConfigSafely(globalNorm, raw);
     const keys: string[] = [];
+    if (merged.enabled !== globalNorm.enabled) keys.push("enabled");
+    if (merged.preset !== globalNorm.preset) keys.push("preset");
     for (const [section, secOut] of Object.entries(effectiveProjectOverrides(globalNorm, merged))) {
       for (const key of Object.keys(secOut)) keys.push(`${section}.${key}`);
     }
     return keys;
   } catch {
     return [];
+  }
+}
+
+// The project config's own enabled flag (undefined when the project has not set
+// one — it then inherits the global choice). Project-scope toggles use this so
+// they reflect the project's own choice instead of the merged/effective value.
+export function getLeakGuardProjectEnabled(projectConfigPath: string): boolean | undefined {
+  if (!existsSync(projectConfigPath)) return undefined;
+  try {
+    const raw = readJsoncFile(projectConfigPath);
+    if (!isRecord(raw)) return undefined;
+    return typeof raw.enabled === "boolean" ? raw.enabled : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -879,37 +870,28 @@ export function saveProjectLeakGuardOverrides(
   warnings: string[] = [],
 ): boolean {
   const globalNorm = normalizeConfig(globalConfig);
-  // Union arrays only ever grow: the safe merge re-adds any global entry a
-  // project draft drops. Warn instead of silently discarding the removal.
-  const globRec = globalNorm as unknown as Record<string, unknown>;
-  const draftRec = nextConfig as unknown as Record<string, unknown>;
-  for (const [section, unionKeys] of Object.entries(PROJECT_UNION_ARRAY_KEYS)) {
-    const globSec = globRec[section] as unknown as Record<string, unknown>;
-    const draftSec = draftRec[section] as unknown as Record<string, unknown>;
-    for (const key of unionKeys) {
-      const globArr = Array.isArray(globSec[key]) ? (globSec[key] as unknown[]) : [];
-      const draftArr = Array.isArray(draftSec[key]) ? (draftSec[key] as unknown[]) : [];
-      if (globArr.some((x) => !draftArr.includes(x))) {
-        warnings.push(`Project config cannot remove global entries from ${section}.${key}.`);
-      }
-    }
-  }
-  // Clamp to what the safe merge will actually apply, so the file can only ever
-  // contain values that take effect — a project can never store a weakening override.
-  const next = mergeProjectConfigSafely(globalNorm, withoutGlobalOnlyKeys(nextConfig), warnings);
-  const out = effectiveProjectOverrides(globalNorm, next);
+  // Full override: the project's config wins outright. Record every key that
+  // differs from the global config — there is nothing to clamp or warn about.
+  const out: Record<string, unknown> = effectiveProjectOverrides(globalNorm, nextConfig);
 
-  // No effective override: nothing to save. Skip the write (an empty file would
-  // flip projectConfigExists on) and report the no-op honestly.
-  if (Object.keys(out).length === 0) return false;
+  // The master enabled flag and the active preset are top-level per-project
+  // choices: record them whenever they differ from the global ones.
+  if (nextConfig.enabled !== globalNorm.enabled) out.enabled = nextConfig.enabled;
+  if (nextConfig.preset !== globalNorm.preset) out.preset = nextConfig.preset;
 
   const content = `${JSON.stringify(out, null, 2)}\n`;
   if (existsSync(filePath)) {
+    // An existing file is rewritten whenever the content changed — clearing a
+    // stale enabled key (turning a project back on) must not skip the write.
     try {
       if (readFileSync(filePath, "utf8") === content) return false;
     } catch {
       // unreadable; fall through and overwrite
     }
+  } else if (Object.keys(out).length === 0) {
+    // No overrides and no file yet: skip the write (an empty file would flip
+    // projectConfigExists on) and report the no-op honestly.
+    return false;
   }
   writePrivateFileAtomic(filePath, content);
   return true;

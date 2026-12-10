@@ -209,8 +209,8 @@ export default defineTuiPlugin({
         },
         {
           id: "leak-guard.toggle",
-          title: "Leak Guard: Toggle enabled/paused",
-          description: "Enable or pause Leak Guard runtime hooks",
+          title: "Leak Guard: Toggle protection",
+          description: "Turn Leak Guard runtime hooks on or off",
           group: "Leak Guard",
           palette: true,
           run: async () => {

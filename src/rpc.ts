@@ -8,7 +8,19 @@ import type {
 } from "./companions.js";
 import type { PluginUpdateInfo } from "./plugin-updates.js";
 import type { LeakGuardConfig, PresetId } from "./config.js";
+import type { ConfiguredInferenceServers } from "./inference-servers.js";
 import type { OpenCodeAuditReport } from "./opencode-audit.js";
+
+export interface AvailableIntegrationInfo {
+  id: string;
+  name: string;
+  source?: string;
+}
+
+export interface LeakGuardToolInfo {
+  id: string;
+  description?: string;
+}
 
 export interface LeakGuardStatusPayload {
   enabled: boolean;
@@ -21,6 +33,10 @@ export interface LeakGuardStatusPayload {
   config: LeakGuardConfig;
   globalConfig?: LeakGuardConfig;
   projectOverrideKeys?: string[];
+  projectEnabled?: boolean;
+  configuredInferenceServers?: ConfiguredInferenceServers;
+  availableIntegrations?: AvailableIntegrationInfo[];
+  availableTools?: LeakGuardToolInfo[];
   audit: OpenCodeAuditReport;
   companions: Array<
     CompanionPluginStatus & {
@@ -155,8 +171,21 @@ const STATUS_PAYLOAD_SCHEMA = {
     config: CONFIG_SCHEMA,
     globalConfig: CONFIG_SCHEMA,
     projectOverrideKeys: { type: "array", items: { type: "string" } },
+    projectEnabled: { type: "boolean" },
     audit: AUDIT_REPORT_SCHEMA,
     companions: { type: "array", items: COMPANION_STATUS_SCHEMA },
+    availableTools: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          description: { type: "string" },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+    },
     selfUpdate: PLUGIN_UPDATE_INFO_SCHEMA,
   },
   required: [
@@ -196,6 +225,7 @@ export const LeakGuardRpc = Rpc.define({
         type: "object",
         properties: {
           enabled: { type: "boolean" },
+          scope: { type: "string", enum: ["global", "project"] },
         },
         required: ["enabled"],
         additionalProperties: false,
@@ -206,10 +236,35 @@ export const LeakGuardRpc = Rpc.define({
       input: {
         type: "object",
         properties: {
-          preset: { type: "string", enum: ["lockdown", "balanced", "audit-only"] },
+          preset: { type: "string" },
           scope: { type: "string", enum: ["global", "project"] },
         },
         required: ["preset"],
+        additionalProperties: false,
+      },
+      output: ACTION_RESULT_SCHEMA,
+    },
+    saveCustomPreset: {
+      input: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          config: CONFIG_SCHEMA,
+          scope: { type: "string", enum: ["global", "project"] },
+        },
+        required: ["name"],
+        additionalProperties: false,
+      },
+      output: ACTION_RESULT_SCHEMA,
+    },
+    deleteCustomPreset: {
+      input: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          directories: { type: "array", items: { type: "string" } },
+        },
+        required: ["id"],
         additionalProperties: false,
       },
       output: ACTION_RESULT_SCHEMA,
@@ -288,6 +343,24 @@ export const LeakGuardRpc = Rpc.define({
         type: "object",
         properties: { ok: { type: "boolean" }, message: { type: "string" } },
         required: ["ok", "message"],
+        additionalProperties: false,
+      },
+    },
+    countProjectConfigs: {
+      input: {
+        type: "object",
+        properties: {
+          directories: { type: "array", items: { type: "string" } },
+        },
+        required: ["directories"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          count: { type: "number" },
+        },
+        required: ["count"],
         additionalProperties: false,
       },
     },

@@ -39,11 +39,18 @@ Every plugin's `SettingsPage` container uses:
 
 Sections appear in this exact order:
 
+Plugins with per-project settings render a **scope tab bar** above the sections: one scrollable `role="tablist"` line (a **Settings & Info** tab first and default, a **Global** tab, plus one tab per known project) with `ctx.ui.IconButton` prev/next arrows. Per-tab rules:
+
+- Project tabs open with a **project-overrides summary card** (override count, project config path, per-setting reset, `Reset all overrides`) — a status summary, not a technical control, so it does not belong in an Advanced drawer.
+- The **Settings & Info** tab (default) renders the **Display & Controls** card, the **OpenCode Security Suite** card, and the **Links** section — no enable toggle, no rules, no hero. The hero (including the 3-pill strip and the per-scope enable toggle) renders on every tab except Settings & Info.
+- The enable toggle is per-scope: on the Global tab it writes to the global config, on a project tab it writes only to that project's config (a legitimate per-project choice, tracked as a project override).
+- **Display & Controls**, the **OpenCode Security Suite** card, and **Links** render on the Settings & Info tab only (global scope).
+
 1. **Status Hero Card (`SettingsCard`)**
    - `CardHeader` with plugin icon (`lock` / `mcp` / `shield`), title, live `StatusBadge` (`dot: true`), plain-English subtitle, and `Refresh` button (wrapped in `Tooltip`).
    - Error/warning `CalloutBanner`s when `configError`, warnings, or missing runtime occur.
    - 3-pill horizontal summary bar (`StatPill`s with `flex: "1 1 130px"`).
-   - Primary enable/emergency control row (divided) and, where applicable, clickable preset cards (`flex: "1 1 180px"`, title + `Active` badge + 1-line plain summary).
+   - Contextual control rows (divided, where applicable) and, where applicable, clickable preset cards (`flex: "1 1 180px"`, title + `Active` badge + 1-line plain summary). The enable toggle lives here as a divided per-scope switch row: each tab's toggle writes only to that scope's config.
 2. **Core Protection Card(s) (`SettingsCard`)**
    - `CardHeader` with icon, title, live status badge (when meaningful), description, and contextual bulk buttons.
    - Divided `SettingRow`s (`divided` prop adds `padding-top: 10px; border-top: 1px solid var(--border-weak-base)`).
@@ -104,6 +111,8 @@ Before finishing any GUI change in any of the three plugins, verify:
 - [ ] No raw `<input>` is used where `ctx.ui.TextInput` or `RuleListEditor` belongs.
 - [ ] `InfoTip` tooltips are used selectively (helpful context only, not clutter).
 - [ ] Technical/rare options live inside a collapsible `Advanced ...` drawer.
+- [ ] Plugins with per-project settings: scope tab bar present with **Settings & Info** as first/default tab (Display & Controls, Security Suite, Links — no enable toggle), hero rendered on every tab except Settings & Info with the per-scope enable toggle.
+- [ ] Toggle naming is identical everywhere: label `Enable Leak Guard`, off action `Turn off Leak Guard`, off-state badge `Disabled` (danger tone). On plugins with per-project settings the toggle is per-scope — each tab writes only to that scope's config.
 - [ ] `Display & Controls`, `OpenCode Security Suite`, and `Links` match the sibling plugins.
 - [ ] Every `SettingsPage.entries` `id` matches an actual `id="..."` in the rendered DOM.
 - [ ] `npm run all` (`tsc --noEmit`, `build`, and tests) passes cleanly.

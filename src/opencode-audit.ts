@@ -35,10 +35,6 @@ export interface PolicyEntry {
 
 export const RECOMMENDED_DENY_POLICIES: readonly PolicyEntry[] = [
   { action: "websearch.use", resource: "*", effect: "deny" },
-  { action: "integration.connect", resource: "*", effect: "deny" },
-  { action: "integration.use", resource: "*", effect: "deny" },
-  { action: "experimental.tool.auto", resource: "*", effect: "deny" },
-  { action: "experimental.permission.save", resource: "*", effect: "deny" },
 ];
 
 function readConfigObject(path: string): { exists: boolean; data: Record<string, unknown>; error?: string } {
@@ -379,4 +375,89 @@ export function applyHardenedOpenCodeConfig(
     }
   }
   return { changed, path: globalConfigPath };
+}
+
+// Restores the raw `.bak` original only when the file still matches exactly the
+// hardened output we wrote, so manual edits made after hardening are never clobbered.
+// The `.bak` is kept as the "was hardened" marker so re-apply can find it again.
+function revertHardenedOpenCodeFile(configPath: string): boolean {
+  const backupPath = `${configPath}.bak`;
+  if (!existsSync(configPath) || !existsSync(backupPath)) {
+    return false;
+  }
+  const backup = readConfigObject(backupPath);
+  if (backup.error) {
+    return false;
+  }
+  const expectedHardened = `${JSON.stringify(buildHardenedOpenCodeConfig(backup.data), null, 2)}\n`;
+  if (readFileSync(configPath, "utf8") !== expectedHardened) {
+    return false;
+  }
+  writePrivateFileAtomic(configPath, readFileSync(backupPath, "utf8"));
+  return true;
+}
+
+// Re-applies hardening to the file as it is now, so edits made while Leak Guard was
+// off are preserved and still hardened instead of silently losing protection.
+// Only a file that no longer parses falls back to restoring the `.bak` original.
+function reapplyHardenedOpenCodeFile(configPath: string): boolean {
+  const backupPath = `${configPath}.bak`;
+  if (!existsSync(configPath) || !existsSync(backupPath)) {
+    return false;
+  }
+  try {
+    if (readConfigObject(configPath).error) {
+      if (readConfigObject(backupPath).error) {
+        return false;
+      }
+      writePrivateFileAtomic(configPath, readFileSync(backupPath, "utf8"));
+    }
+    return hardenSingleOpenCodeFile(configPath);
+  } catch {
+    return false;
+  }
+}
+
+export function revertHardenedOpenCodeConfig(
+  globalConfigPath: string,
+  projectConfigPath?: string,
+): {
+  reverted: boolean;
+  path: string;
+  projectReverted?: boolean;
+  projectPath?: string;
+} {
+  const reverted = revertHardenedOpenCodeFile(globalConfigPath);
+  if (projectConfigPath && projectConfigPath !== globalConfigPath && existsSync(projectConfigPath)) {
+    const projectReverted = revertHardenedOpenCodeFile(projectConfigPath);
+    return {
+      reverted: reverted || projectReverted,
+      path: globalConfigPath,
+      projectReverted,
+      projectPath: projectConfigPath,
+    };
+  }
+  return { reverted, path: globalConfigPath };
+}
+
+export function reapplyHardenedOpenCodeConfig(
+  globalConfigPath: string,
+  projectConfigPath?: string,
+): {
+  reapplied: boolean;
+  path: string;
+  projectReapplied?: boolean;
+  projectPath?: string;
+} {
+  const reapplied = reapplyHardenedOpenCodeFile(globalConfigPath);
+  if (projectConfigPath && projectConfigPath !== globalConfigPath && existsSync(projectConfigPath)) {
+    const projectReapplied = reapplyHardenedOpenCodeFile(projectConfigPath);
+    return {
+      reapplied: reapplied || projectReapplied,
+      path: globalConfigPath,
+      projectReapplied,
+      projectPath: projectConfigPath,
+    };
+  }
+  return { reapplied, path: globalConfigPath };
 }

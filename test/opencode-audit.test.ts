@@ -7,6 +7,8 @@ import test from "node:test";
 import {
   applyHardenedOpenCodeConfig,
   auditOpenCodeConfigs,
+  reapplyHardenedOpenCodeConfig,
+  revertHardenedOpenCodeConfig,
   RECOMMENDED_DENY_POLICIES,
 } from "../src/opencode-audit.js";
 
@@ -221,6 +223,115 @@ test("auditOpenCodeConfigs flags custom lsp, formatter, enterprise.url, and unve
           f.current === "some-third-party-plugin@1.0.0",
       ),
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("revertHardenedOpenCodeConfig restores the original when untouched; reapply re-hardens", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-revert-"));
+  try {
+    const configPath = join(root, "opencode.json");
+    const original = JSON.stringify({ model: "anthropic/claude-sonnet", share: "manual" }, null, 2) + "\n";
+    writeFileSync(configPath, original);
+
+    applyHardenedOpenCodeConfig(configPath);
+    assert.notEqual(readFileSync(configPath, "utf8"), original);
+
+    // Revert restores the original bytes and keeps the .bak as the hardened marker.
+    const reverted = revertHardenedOpenCodeConfig(configPath);
+    assert.equal(reverted.reverted, true);
+    assert.equal(readFileSync(configPath, "utf8"), original);
+    assert.ok(existsSync(`${configPath}.bak`));
+
+    // Re-apply re-hardens because the file is back to its .bak original.
+    const reapplied = reapplyHardenedOpenCodeConfig(configPath);
+    assert.equal(reapplied.reapplied, true);
+    const reparsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    assert.equal(reparsed.websearch, false);
+    assert.equal(reparsed.share, "disabled");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("revert refuses to touch an opencode.json edited after hardening", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-edit-"));
+  try {
+    const configPath = join(root, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ share: "manual" }, null, 2) + "\n");
+    applyHardenedOpenCodeConfig(configPath);
+
+    // User edits the hardened file after hardening.
+    const edited = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    edited.model = "my-edit";
+    writeFileSync(configPath, JSON.stringify(edited, null, 2) + "\n");
+
+    // Revert must NOT clobber the manual edit.
+    const reverted = revertHardenedOpenCodeConfig(configPath);
+    assert.equal(reverted.reverted, false);
+    assert.equal((JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>).model, "my-edit");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reapply re-hardens an opencode.json edited while Leak Guard was off", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-reapply-edit-"));
+  try {
+    const configPath = join(root, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ share: "manual" }, null, 2) + "\n");
+    applyHardenedOpenCodeConfig(configPath);
+    revertHardenedOpenCodeConfig(configPath);
+
+    // User edits the reverted (unhardened) file before turning Leak Guard back on.
+    const edited = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    edited.model = "my-edit";
+    writeFileSync(configPath, JSON.stringify(edited, null, 2) + "\n");
+
+    const reapplied = reapplyHardenedOpenCodeConfig(configPath);
+    assert.equal(reapplied.reapplied, true);
+    const reparsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    assert.equal(reparsed.model, "my-edit");
+    assert.equal(reparsed.websearch, false);
+    assert.equal(reparsed.share, "disabled");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reapply restores the .bak when the current opencode.json does not parse", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-reapply-corrupt-"));
+  try {
+    const configPath = join(root, "opencode.json");
+    writeFileSync(configPath, JSON.stringify({ share: "manual" }, null, 2) + "\n");
+    applyHardenedOpenCodeConfig(configPath);
+    revertHardenedOpenCodeConfig(configPath);
+    writeFileSync(configPath, "{ not valid json");
+
+    const reapplied = reapplyHardenedOpenCodeConfig(configPath);
+    assert.equal(reapplied.reapplied, true);
+    const reparsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    assert.equal(reparsed.share, "disabled");
+    assert.equal(reparsed.websearch, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("revert and reapply are no-ops when there is no .bak (config created by hardening)", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-audit-nobak-"));
+  try {
+    const configPath = join(root, "opencode.json");
+    // Missing file → hardening creates it with no .bak to restore from.
+    const created = applyHardenedOpenCodeConfig(configPath);
+    assert.equal(created.changed, true);
+    assert.equal(existsSync(`${configPath}.bak`), false);
+
+    assert.equal(revertHardenedOpenCodeConfig(configPath).reverted, false);
+    assert.equal(reapplyHardenedOpenCodeConfig(configPath).reapplied, false);
+    // The created file is left as-is (nothing to restore to).
+    assert.equal((JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>).websearch, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

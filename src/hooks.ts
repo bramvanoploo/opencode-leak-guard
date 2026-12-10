@@ -11,6 +11,11 @@ import {
 } from "./config.js";
 
 const LOCAL_SERVICE_INTEGRATION_SET = new Set<string>(LOCAL_SERVICE_INTEGRATIONS);
+import {
+  loadConfiguredInferenceServers,
+  normalizeInferenceBaseUrl,
+  type ConfiguredInferenceServers,
+} from "./inference-servers.js";
 import { applyHardenedOpenCodeConfig, auditOpenCodeConfigs } from "./opencode-audit.js";
 import { redactSecrets, scanTextForSecrets } from "./secrets.js";
 import { guardedFetchDetailed, normalizeHost, validateUrlTarget } from "./webfetch-guard.js";
@@ -22,6 +27,8 @@ export interface LeakGuardRuntime {
   getOpenCodeGlobalPath: () => string;
   getOpenCodeProjectPath: () => string;
   getGlobalConfigPath: () => string;
+  getConfiguredInferenceServers?: () => ConfiguredInferenceServers;
+  onIntegrationsSeen?: (integrations: Array<{ id: string; name: string }>) => void;
   reloadAll: () => Promise<void>;
   notify: (message: string, variant?: "info" | "success" | "warning" | "error") => Promise<void>;
 }
@@ -108,10 +115,40 @@ function isLocalhostUrl(urlStr: string): boolean {
   }
 }
 
-function isLlmEndpointAllowed(urlStr: string, cfg: LeakGuardConfig): boolean {
+function isWsEquivalentAllowed(urlStr: string, configuredBaseUrls: readonly string[]): boolean {
+  if (configuredBaseUrls.length === 0 || !urlStr) return false;
+  let target: URL;
+  try {
+    target = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  if (target.protocol !== "ws:" && target.protocol !== "wss:") return false;
+
+  const equivalentHttpProtocol = target.protocol === "ws:" ? "http:" : "https:";
+  const equivalentHttpUrl = `${equivalentHttpProtocol}//${target.host}${target.pathname}${target.search}${target.hash}`;
+  return isUrlAllowedByBaseList(equivalentHttpUrl, configuredBaseUrls);
+}
+
+function isLlmEndpointAllowed(
+  urlStr: string,
+  cfg: LeakGuardConfig,
+  configuredServers: ConfiguredInferenceServers,
+  opts?: { allowWsEquivalentForConfigured?: boolean },
+): boolean {
   return (
     (cfg.llmGuard.localOnly && isLocalhostUrl(urlStr)) ||
-    isUrlAllowedByBaseList(urlStr, cfg.llmGuard.allowedBaseUrls)
+    isUrlAllowedByBaseList(urlStr, cfg.llmGuard.allowedBaseUrls) ||
+    isUrlAllowedByBaseList(urlStr, configuredServers.baseUrls) ||
+    (opts?.allowWsEquivalentForConfigured === true &&
+      isWsEquivalentAllowed(urlStr, configuredServers.baseUrls))
+  );
+}
+
+function getRuntimeConfiguredServers(rt: LeakGuardRuntime): ConfiguredInferenceServers {
+  return (
+    rt.getConfiguredInferenceServers?.() ??
+    loadConfiguredInferenceServers(rt.getOpenCodeGlobalPath(), rt.getOpenCodeProjectPath())
   );
 }
 
@@ -266,16 +303,86 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
     }),
   );
 
-  // 4. Integration transform: block or allowlist integrations
+  // 4. Integration transform: block, allowlist, or per-integration disable
   registrations.push(
     await ctx.integration.transform((editor) => {
+      const integrations = editor.list();
+      rt.onIntegrationsSeen?.(
+        integrations.map((item) => ({
+          id: item.id,
+          name: typeof item.name === "string" && item.name.trim() ? item.name : item.id,
+        })),
+      );
+
       const cfg = rt.getConfig();
-      if (!cfg.enabled || cfg.integrations.mode === "allow") return;
+      if (!cfg.enabled) return;
+      const hasConnectRestrictions =
+        cfg.integrations.connectDisabledIds.length > 0 ||
+        cfg.integrations.disabledConnectMethods.length > 0;
+      if (
+        cfg.integrations.mode === "allow" &&
+        cfg.integrations.disabledIds.length === 0 &&
+        !hasConnectRestrictions
+      ) {
+        return;
+      }
 
       const allowed = new Set(cfg.integrations.allowedIds);
-      for (const integration of editor.list()) {
-        if (cfg.integrations.mode === "allowlist" && allowed.has(integration.id)) continue;
+      const disabled = new Set(cfg.integrations.disabledIds.map((id) => id.toLowerCase()));
+      const connectDisabled = new Set(
+        cfg.integrations.connectDisabledIds.map((id) => id.toLowerCase()),
+      );
+      const disabledMethods = new Set<string>(cfg.integrations.disabledConnectMethods);
+      const configuredProviders = new Set(
+        getRuntimeConfiguredServers(rt).providerIds.map((p) => p.toLowerCase()),
+      );
+
+      const enforceConnectMethods = (integrationId: string) => {
+        if (
+          typeof editor.method?.list !== "function" ||
+          typeof editor.method?.remove !== "function"
+        ) {
+          return;
+        }
+        const blockAllMethods = connectDisabled.has(integrationId.toLowerCase());
+        if (!blockAllMethods && disabledMethods.size === 0) return;
+        for (const method of editor.method.list(integrationId)) {
+          if (blockAllMethods || disabledMethods.has(method.type)) {
+            editor.method.remove(integrationId, method);
+            appendAuditLog(rt.getAuditLogPath(), {
+              category: "integration",
+              outcome: "blocked",
+              target: `${integrationId} (${method.type})`,
+              reason: blockAllMethods
+                ? "Integration connection methods disabled (integrations.connectDisabledIds)"
+                : `Connection method "${method.type}" disabled (integrations.disabledConnectMethods)`,
+            });
+          }
+        }
+      };
+
+      for (const integration of integrations) {
+        if (configuredProviders.has(integration.id.toLowerCase())) continue;
+        if (disabled.has(integration.id.toLowerCase())) {
+          editor.remove(integration.id);
+          appendAuditLog(rt.getAuditLogPath(), {
+            category: "integration",
+            outcome: "blocked",
+            target: integration.id,
+            reason: "Integration disabled by per-integration toggle (integrations.disabledIds)",
+          });
+          continue;
+        }
+        if (cfg.integrations.mode === "allow") {
+          enforceConnectMethods(integration.id);
+          continue;
+        }
+        if (cfg.integrations.mode === "allowlist" && allowed.has(integration.id)) {
+          enforceConnectMethods(integration.id);
+          continue;
+        }
         if (cfg.llmGuard.localOnly && LOCAL_SERVICE_INTEGRATION_SET.has(integration.id.toLowerCase())) {
+          enforceConnectMethods(integration.id);
           continue;
         }
         editor.remove(integration.id);
@@ -319,10 +426,23 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
       if (!cfg.enabled) return;
       if (!cfg.llmGuard.localOnly && cfg.llmGuard.allowedProviders.length === 0) return;
 
-      const allowed = new Set(cfg.llmGuard.allowedProviders.map((p) => p.toLowerCase()));
+      const configuredServers = getRuntimeConfiguredServers(rt);
+      const allowed = new Set([
+        ...cfg.llmGuard.allowedProviders.map((p) => p.toLowerCase()),
+        ...configuredServers.providerIds.map((p) => p.toLowerCase()),
+      ]);
       for (const record of editor.list()) {
         const id = record.provider.id;
-        if (allowed.size > 0 && !allowed.has(id.toLowerCase())) {
+        const settings = record.provider.settings as Record<string, unknown> | undefined;
+        const settingsUrl = settings
+          ? normalizeInferenceBaseUrl(
+              settings.baseURL ?? settings.baseUrl ?? settings.url ?? settings.endpoint,
+            )
+          : undefined;
+        const hasAllowedEndpoint =
+          settingsUrl !== undefined && isLlmEndpointAllowed(settingsUrl, cfg, configuredServers);
+
+        if (allowed.size > 0 && !allowed.has(id.toLowerCase()) && !hasAllowedEndpoint) {
           editor.remove(id);
           appendAuditLog(rt.getAuditLogPath(), {
             category: "llm-guard",
@@ -482,7 +602,8 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
       if (!cfg.llmGuard.localOnly) return;
 
       const baseUrl = event.baseURL ?? "";
-      if (!baseUrl || !isLlmEndpointAllowed(baseUrl, cfg)) {
+      const configuredServers = getRuntimeConfiguredServers(rt);
+      if (!baseUrl || !isLlmEndpointAllowed(baseUrl, cfg, configuredServers)) {
         appendAuditLog(rt.getAuditLogPath(), {
           category: "llm-guard",
           outcome: "blocked",
@@ -503,7 +624,8 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
       if (!cfg.enabled) return;
       if (!cfg.llmGuard.localOnly) return;
 
-      if (!isLlmEndpointAllowed(event.url, cfg)) {
+      const configuredServers = getRuntimeConfiguredServers(rt);
+      if (!isLlmEndpointAllowed(event.url, cfg, configuredServers, { allowWsEquivalentForConfigured: true })) {
         appendAuditLog(rt.getAuditLogPath(), {
           category: "llm-guard",
           outcome: "blocked",
@@ -552,7 +674,8 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
 
       if (cfg.llmGuard.localOnly) {
         const reqUrl = event.request.url;
-        if (!isLlmEndpointAllowed(reqUrl, cfg)) {
+        const configuredServers = getRuntimeConfiguredServers(rt);
+        if (!isLlmEndpointAllowed(reqUrl, cfg, configuredServers)) {
           appendAuditLog(rt.getAuditLogPath(), {
             category: "llm-guard",
             outcome: "blocked",

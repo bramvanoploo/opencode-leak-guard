@@ -30,35 +30,30 @@ test("parseJsonc strips line comments, block comments, and trailing commas", () 
   assert.deepEqual(parseJsonc(raw), { enabled: true, push: { mode: "block" } });
 });
 
-test("mergeProjectConfigSafely prevents project config from weakening global containment", () => {
+test("mergeProjectConfigSafely lets project config override global containment", () => {
   const globalCfg = createDefaultConfig();
   globalCfg.llmGuard.localOnly = true;
 
-  const warnings: string[] = [];
-  const merged = mergeProjectConfigSafely(
-    globalCfg,
-    {
-      enabled: false,
-      websearch: { mode: "allow" },
-      webfetch: { mode: "allow", blockPrivateIps: false },
-      references: { mode: "allow" },
-      integrations: { mode: "allow" },
-      push: { mode: "allow" },
-      llmGuard: { secretScan: "off", localOnly: false },
-    },
-    warnings,
-  );
+  const merged = mergeProjectConfigSafely(globalCfg, {
+    enabled: false,
+    websearch: { mode: "allow" },
+    webfetch: { mode: "allow", blockPrivateIps: false },
+    references: { mode: "allow" },
+    integrations: { mode: "allow" },
+    push: { mode: "allow" },
+    llmGuard: { secretScan: "off", localOnly: false },
+  });
 
-  assert.equal(merged.enabled, true);
-  assert.equal(merged.websearch.mode, "block");
-  assert.equal(merged.webfetch.mode, "redirect-guard");
-  assert.equal(merged.webfetch.blockPrivateIps, true);
-  assert.equal(merged.references.mode, "block-remote");
-  assert.equal(merged.integrations.mode, "block");
-  assert.equal(merged.push.mode, "block");
-  assert.equal(merged.llmGuard.secretScan, "block");
-  assert.equal(merged.llmGuard.localOnly, true);
-  assert.ok(warnings.length >= 6);
+  // Full override: every option the project sets wins over the global value.
+  assert.equal(merged.enabled, false);
+  assert.equal(merged.websearch.mode, "allow");
+  assert.equal(merged.webfetch.mode, "allow");
+  assert.equal(merged.webfetch.blockPrivateIps, false);
+  assert.equal(merged.references.mode, "allow");
+  assert.equal(merged.integrations.mode, "allow");
+  assert.equal(merged.push.mode, "allow");
+  assert.equal(merged.llmGuard.secretScan, "off");
+  assert.equal(merged.llmGuard.localOnly, false);
 });
 
 test("loadLeakGuardConfig loads global and project configs from XDG_CONFIG_HOME", () => {
@@ -79,7 +74,8 @@ test("loadLeakGuardConfig loads global and project configs from XDG_CONFIG_HOME"
     );
 
     const loaded = loadLeakGuardConfig(projectDir, { XDG_CONFIG_HOME: xdg });
-    assert.deepEqual(loaded.config.webfetch.deniedDomains, ["evil.example", "paste.example"]);
+    // The project's deny-list replaces the global one (full override).
+    assert.deepEqual(loaded.config.webfetch.deniedDomains, ["paste.example"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -116,11 +112,11 @@ test("parseJsonc preserves trailing-comma-like sequences inside string literals"
   assert.deepEqual(parsed.arr, [1]);
 });
 
-test("mergeProjectConfigSafely allows project config to tighten blockPrivateIps", () => {
+test("mergeProjectConfigSafely lets project config override blockPrivateIps", () => {
   const globalCfg = createDefaultConfig();
-  globalCfg.webfetch.blockPrivateIps = false;
-  const merged = mergeProjectConfigSafely(globalCfg, { webfetch: { blockPrivateIps: true } });
-  assert.equal(merged.webfetch.blockPrivateIps, true);
+  globalCfg.webfetch.blockPrivateIps = true;
+  const merged = mergeProjectConfigSafely(globalCfg, { webfetch: { blockPrivateIps: false } });
+  assert.equal(merged.webfetch.blockPrivateIps, false);
 });
 
 test("writePrivateFileAtomic refuses to overwrite a symlink", () => {
@@ -137,10 +133,10 @@ test("writePrivateFileAtomic refuses to overwrite a symlink", () => {
   }
 });
 
-test("mergeProjectConfigSafely warns when project config tries to set global-only allow-lists", () => {
+test("mergeProjectConfigSafely lets project config set allow-lists without warnings", () => {
   const globalCfg = createDefaultConfig();
   const warnings: string[] = [];
-  mergeProjectConfigSafely(
+  const merged = mergeProjectConfigSafely(
     globalCfg,
     {
       webfetch: { allowedDomains: ["example.test"] },
@@ -151,17 +147,13 @@ test("mergeProjectConfigSafely warns when project config tries to set global-onl
     },
     warnings,
   );
-  assert.equal(warnings.length, 6);
-  assert.ok(warnings.some((w) => w.includes("webfetch.allowedDomains")));
-  assert.ok(warnings.some((w) => w.includes("references.allowedUrls")));
-  assert.ok(warnings.some((w) => w.includes("integrations.allowedIds")));
-  assert.ok(warnings.some((w) => w.includes("skills.allowedIds")));
-  assert.ok(warnings.some((w) => w.includes("llmGuard.allowedBaseUrls")));
-  assert.ok(warnings.some((w) => w.includes("llmGuard.allowedProviders")));
-
-  const quiet: string[] = [];
-  mergeProjectConfigSafely(globalCfg, { references: { allowedUrls: [] } }, quiet);
-  assert.equal(quiet.length, 0);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(merged.webfetch.allowedDomains, ["example.test"]);
+  assert.deepEqual(merged.references.allowedUrls, ["https://refs.example"]);
+  assert.deepEqual(merged.integrations.allowedIds, ["some-integration"]);
+  assert.deepEqual(merged.skills.allowedIds, ["some-skill"]);
+  assert.deepEqual(merged.llmGuard.allowedBaseUrls, ["http://example.test"]);
+  assert.deepEqual(merged.llmGuard.allowedProviders, ["openai"]);
 });
 
 test("parseJsonc preserves backslash escapes inside string literals", () => {
@@ -215,7 +207,7 @@ test("writePrivateFileAtomic tolerates chmod failure on a root-owned directory",
   }
 });
 
-test("saveProjectLeakGuardOverrides writes only effective, tightening overrides", () => {
+test("saveProjectLeakGuardOverrides writes the project's effective overrides", () => {
   const root = mkdtempSync(join(tmpdir(), "lg-proj-save-"));
   try {
     const globalCfg = createDefaultConfig();
@@ -239,45 +231,52 @@ test("saveProjectLeakGuardOverrides writes only effective, tightening overrides"
   }
 });
 
-test("saveProjectLeakGuardOverrides clamps weakening overrides and skips the write", () => {
+test("saveProjectLeakGuardOverrides saves loosening overrides under full override", () => {
   const root = mkdtempSync(join(tmpdir(), "lg-proj-clamp-"));
   try {
     const globalCfg = createDefaultConfig();
     const projectPath = join(root, "leak-guard.json");
 
-    // Every change below would weaken global protection; the safe merge clamps
-    // them all away, so nothing effective remains and no file may be created.
+    // Under full override a project may loosen global protection; every differing
+    // key is recorded wholesale and the file is written.
     const next = cloneConfig(globalCfg);
-    next.enabled = false;
     next.preset = "audit-only";
     next.webfetch.mode = "allow";
-    next.webfetch.maxRedirects = 100;
     next.webfetch.blockPrivateIps = false;
     next.webfetch.allowedDomains = ["paste.example"];
     next.llmGuard.secretScan = "off";
 
-    assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg), false);
-    assert.equal(existsSync(projectPath), false);
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg), true);
+    assert.equal(existsSync(projectPath), true);
+    const written = JSON.parse(readFileSync(projectPath, "utf8")) as Record<string, Record<string, unknown>>;
+    assert.equal(written.preset, "audit-only");
+    assert.equal((written.webfetch as Record<string, unknown>).mode, "allow");
+    assert.equal((written.llmGuard as Record<string, unknown>).secretScan, "off");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("saveProjectLeakGuardOverrides ignores global-only display and preset keys", () => {
+test("saveProjectLeakGuardOverrides ignores global-only display keys but records preset", () => {
   const root = mkdtempSync(join(tmpdir(), "lg-proj-display-"));
   try {
     const globalCfg = createDefaultConfig();
     const projectPath = join(root, "leak-guard.json");
 
+    // Display toggles are global-only: never recorded, so with nothing else
+    // changed there is no delta and no file is written.
     const next = cloneConfig(globalCfg);
     next.showBubble = false;
     next.showHeaderButton = false;
-    next.preset = "audit-only";
     next.loadProjectConfig = false;
-    next.enabled = false;
-
     assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg), false);
     assert.equal(existsSync(projectPath), false);
+
+    // A differing preset, however, is a legitimate per-project choice.
+    const withPreset = cloneConfig(globalCfg);
+    withPreset.preset = "audit-only";
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, withPreset, globalCfg), true);
+    assert.deepEqual(JSON.parse(readFileSync(projectPath, "utf8")), { preset: "audit-only" });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -321,9 +320,13 @@ test("getLeakGuardProjectOverrideKeys lists only effective project overrides", (
       }),
     );
     const globalCfg = createDefaultConfig();
-    assert.deepEqual(getLeakGuardProjectOverrideKeys(file, globalCfg), [
-      "webfetch.deniedDomains",
+    // Allow-lists and the preset are now effective project overrides too.
+    assert.deepEqual(getLeakGuardProjectOverrideKeys(file, globalCfg).sort(), [
+      "llmGuard.allowedProviders",
       "llmGuard.customPatterns",
+      "preset",
+      "webfetch.allowedDomains",
+      "webfetch.deniedDomains",
     ]);
     // A project value identical to the global one takes effect but is not an
     // override: the delta against global is empty.
@@ -337,52 +340,74 @@ test("getLeakGuardProjectOverrideKeys lists only effective project overrides", (
   }
 });
 
-test("saveProjectLeakGuardOverrides surfaces dropped weakening values", () => {
+test("project config can choose its own enabled flag", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-proj-enabled-"));
+  try {
+    const globalCfg = createDefaultConfig(); // enabled: true
+    const projectPath = join(root, "leak-guard.json");
+
+    // Project turns itself off while global stays on: recorded as an override.
+    writeFileSync(projectPath, JSON.stringify({ enabled: false }));
+    assert.deepEqual(getLeakGuardProjectOverrideKeys(projectPath, globalCfg), ["enabled"]);
+
+    // The save delta writes the flag; turning the project back on clears it.
+    const offDraft = cloneConfig(globalCfg);
+    offDraft.enabled = false;
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, offDraft, globalCfg), true);
+    assert.deepEqual(JSON.parse(readFileSync(projectPath, "utf8")), { enabled: false });
+
+    const onDraft = cloneConfig(globalCfg);
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, onDraft, globalCfg), true);
+    assert.equal(readFileSync(projectPath, "utf8"), "{}\n");
+    assert.deepEqual(getLeakGuardProjectOverrideKeys(projectPath, globalCfg), []);
+
+    // Global off + project without a flag inherits the global choice.
+    const globalOff = cloneConfig(globalCfg);
+    globalOff.enabled = false;
+    writeFileSync(projectPath, JSON.stringify({}));
+    assert.equal(mergeProjectConfigSafely(globalOff, {}).enabled, false);
+    assert.deepEqual(getLeakGuardProjectOverrideKeys(projectPath, globalOff), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("saveProjectLeakGuardOverrides saves loosening values without warnings", () => {
   const root = mkdtempSync(join(tmpdir(), "lg-proj-warn-"));
   try {
     const globalCfg = createDefaultConfig();
     const projectPath = join(root, "leak-guard.json");
 
     const next = cloneConfig(globalCfg);
-    next.webfetch.mode = "allow"; // weakens the global redirect-guard
-    next.webfetch.allowedDomains = ["paste.example"]; // global-only: stripped, no false warning
+    next.webfetch.mode = "allow"; // loosens the global redirect-guard
+    next.webfetch.allowedDomains = ["paste.example"]; // a legitimate per-project allow-list
     const warnings: string[] = [];
-    assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg, warnings), false);
-    assert.deepEqual(warnings, ["Project leak-guard.json cannot weaken global webfetch.mode."]);
-    assert.equal(existsSync(projectPath), false);
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg, warnings), true);
+    assert.deepEqual(warnings, []);
+    assert.equal(existsSync(projectPath), true);
+    const written = JSON.parse(readFileSync(projectPath, "utf8")) as Record<string, Record<string, unknown>>;
+    assert.deepEqual(written.webfetch, { mode: "allow", allowedDomains: ["paste.example"] });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("saveProjectLeakGuardOverrides warns when a project draft removes global union entries", () => {
+test("saveProjectLeakGuardOverrides records the project's array values wholesale", () => {
   const root = mkdtempSync(join(tmpdir(), "lg-proj-union-"));
   try {
     const globalCfg = createDefaultConfig();
     globalCfg.websearch.blockedTools = ["websearch", "codesearch"];
     const projectPath = join(root, "leak-guard.json");
 
-    // Adding to a union array is a normal override: no warning, only the added
-    // entry is written.
-    const adding = cloneConfig(globalCfg);
-    adding.websearch.blockedTools = ["websearch", "codesearch", "extra"];
-    const addWarnings: string[] = [];
-    assert.equal(saveProjectLeakGuardOverrides(projectPath, adding, globalCfg, addWarnings), true);
-    assert.deepEqual(addWarnings, []);
-    const added = JSON.parse(readFileSync(projectPath, "utf8")) as Record<string, Record<string, unknown>>;
-    assert.deepEqual(added.websearch, { blockedTools: ["extra"] });
-
-    // A draft that drops a global union entry cannot remove it: the safe merge
-    // re-adds it, and Leak Guard warns instead of silently discarding the edit.
-    const riding = cloneConfig(globalCfg);
-    riding.websearch.blockedTools = ["codesearch"]; // "websearch" dropped
-    riding.webfetch.maxRedirects = 2; // a genuine tightening that rides along
-    const rideWarnings: string[] = [];
-    assert.equal(saveProjectLeakGuardOverrides(projectPath, riding, globalCfg, rideWarnings), true);
-    assert.deepEqual(rideWarnings, ["Project config cannot remove global entries from websearch.blockedTools."]);
+    // Arrays are no longer unions: the project's list replaces the global one and
+    // the whole value is recorded, even when it drops a global entry.
+    const replacing = cloneConfig(globalCfg);
+    replacing.websearch.blockedTools = ["codesearch"]; // "websearch" dropped on purpose
+    const warnings: string[] = [];
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, replacing, globalCfg, warnings), true);
+    assert.deepEqual(warnings, []);
     const written = JSON.parse(readFileSync(projectPath, "utf8")) as Record<string, Record<string, unknown>>;
-    assert.deepEqual(written.webfetch, { maxRedirects: 2 });
-    assert.equal(written.websearch, undefined); // the dropped entry is never written
+    assert.deepEqual(written.websearch, { blockedTools: ["codesearch"] });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -409,9 +434,10 @@ test("loadGlobalOnlyLeakGuardConfig ignores the project file", () => {
       loadGlobalOnlyLeakGuardConfig(projectDir, env).webfetch.deniedDomains,
       ["evil.example"],
     );
+    // loadLeakGuardConfig applies the project override: its deny-list wins.
     assert.deepEqual(
       loadLeakGuardConfig(projectDir, env).config.webfetch.deniedDomains,
-      ["evil.example", "paste.example"],
+      ["paste.example"],
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -63,15 +63,17 @@
 
 `showBubble` and `showHeaderButton` control the desktop UI: the prompt bubble above the input and the toggle button in the window header. Both can also be flipped under **Settings → Leak Guard → Display & Controls** in OpenCode Desktop.
 
-## Project Containment Rules
+## Project Overrides
 
-A repository's `.opencode/leak-guard.json` can **tighten** restrictions (for example, adding `deniedDomains`, `disabledTools`, or `customPatterns`), but it can **never weaken** global containment:
+A repository's `.opencode/leak-guard.json` **fully overrides** the global config for that project. Every option the project sets wins; options it leaves unset fall back to the global value. This includes:
 
-- It cannot set `enabled: false` if global `enabled` is `true`.
-- It cannot relax `websearch.mode`, `webfetch.mode`, `references.mode`, `integrations.mode`, `skills.mode`, `push.mode`, or `llmGuard.secretScan`.
-- It cannot disable `webfetch.blockPrivateIps` or `llmGuard.localOnly` when enabled globally.
-- Allow-lists are global-only: `webfetch.allowedDomains`, `references.allowedUrls`, `integrations.allowedIds`, `skills.allowedIds`, `llmGuard.allowedBaseUrls`, and `llmGuard.allowedProviders` set in the project config are ignored (Leak Guard warns), because a project must not be able to widen what is allowed.
-- Union arrays can only grow: `websearch.blockedTools`, `webfetch.deniedDomains`, `agents.disabledTools`, and `llmGuard.customPatterns` are merged as global+project unions. A project config cannot remove an entry the global config lists — Leak Guard keeps the global entry and warns.
+- The master `enabled` flag — a project can turn Leak Guard off for itself even when it is on globally.
+- Containment modes — `websearch.mode`, `webfetch.mode`, `references.mode`, `integrations.mode`, `skills.mode`, `push.mode`, and `llmGuard.secretScan`.
+- Hardening flags — `webfetch.blockPrivateIps` and `llmGuard.localOnly` can be set per project.
+- Allow-lists — `webfetch.allowedDomains`, `references.allowedUrls`, `integrations.allowedIds`, `skills.allowedIds`, `llmGuard.allowedBaseUrls`, and `llmGuard.allowedProviders` can be set per project.
+- Arrays — `websearch.blockedTools`, `webfetch.deniedDomains`, `agents.disabledTools`, and `llmGuard.customPatterns` are replaced by the project's values, not merged with the global ones. To keep a global entry, list it in the project config as well.
+
+`showBubble`, `showHeaderButton`, and `loadProjectConfig` remain global-only display and master settings.
 
 ## Reloading Configuration
 
