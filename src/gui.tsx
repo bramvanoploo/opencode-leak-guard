@@ -3271,8 +3271,12 @@ export default Plugin.define({
                                   (d) => d.toLowerCase() === item.id.toLowerCase(),
                                 );
                               const isLocal = item.local === true;
-                              const expandable = isMcpRowExpandable(item.id, isLocal);
-                              const expanded = isMcpRowExpanded(item.id);
+                              // Accessors, not values. <For> builds each row inside an
+                              // untracked scope, so a plain const here is read once and frozen;
+                              // calling these inside <Show when={...}> / JSX keeps the signal
+                              // reads tracked so expand/collapse and the sandbox toggle stay live.
+                              const expandable = () => isMcpRowExpandable(item.id, isLocal);
+                              const expanded = () => isMcpRowExpanded(item.id);
                               return (
                                 <div style={{ "border-bottom": "1px solid var(--border-weak-base)" }}>
                                   <div
@@ -3285,18 +3289,18 @@ export default Plugin.define({
                                   >
                                     <div style={{ flex: "1", "min-width": 0 }}>
                                       <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
-                                        <Show when={expandable}>
+                                        <Show when={expandable()}>
                                           <ctx.ui.Button
                                             variant="ghost"
                                             size="small"
                                             aria-label={
-                                              expanded
+                                              expanded()
                                                 ? `Collapse network allowlist for ${item.name}`
                                                 : `Expand network allowlist for ${item.name}`
                                             }
                                             onClick={() => toggleMcpRowExpanded(item.id)}
                                           >
-                                            {expanded ? "▾" : "▸"}
+                                            {expanded() ? "▾" : "▸"}
                                           </ctx.ui.Button>
                                         </Show>
                                         <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
@@ -3313,7 +3317,6 @@ export default Plugin.define({
                                             {item.id}
                                           </span>
                                         </Show>
-                                        <StatusBadge tone={isLocal ? "neutral" : "caution"} label={isLocal ? "Local" : "Remote"} />
                                       </div>
                                       <div
                                         style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}
@@ -3324,6 +3327,9 @@ export default Plugin.define({
                                             : "Enabled in this scope."
                                           : "Disabled in this scope (its tools are unavailable)."}
                                       </div>
+                                    </div>
+                                    <div style={{ "flex-shrink": "0", display: "flex", "align-items": "center" }}>
+                                      <StatusBadge tone={isLocal ? "neutral" : "caution"} label={isLocal ? "Local" : "Remote"} />
                                     </div>
                                     <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
                                       <ctx.ui.Switch
@@ -3368,7 +3374,7 @@ export default Plugin.define({
                                       </div>
                                     </Show>
                                   </div>
-                                  <Show when={expandable && expanded}>
+                                  <Show when={expandable() && expanded()}>
                                     <div style={{ padding: "2px 10px 10px 34px" }}>
                                       <RuleListEditor
                                         ui={ctx.ui}
