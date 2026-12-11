@@ -5,12 +5,10 @@ import type { Registration } from "@opencode/plugin/promise/registration";
 import { appendAuditLog, clearAuditLogs, formatAuditLogEntry, readAuditLogs } from "./audit-log.js";
 import {
   applyPresetToConfig,
-  LOCAL_SERVICE_INTEGRATIONS,
   saveLeakGuardConfig,
   type LeakGuardConfig,
 } from "./config.js";
 
-const LOCAL_SERVICE_INTEGRATION_SET = new Set<string>(LOCAL_SERVICE_INTEGRATIONS);
 import {
   loadConfiguredInferenceServers,
   normalizeInferenceBaseUrl,
@@ -19,6 +17,28 @@ import {
 import { applyHardenedOpenCodeConfig, auditOpenCodeConfigs } from "./opencode-audit.js";
 import { redactSecrets, scanTextForSecrets } from "./secrets.js";
 import { guardedFetchDetailed, normalizeHost, validateUrlTarget } from "./webfetch-guard.js";
+import * as mcpSandbox from "./mcp-sandbox.js";
+
+function mcpServerType(config: unknown): string {
+  return config && typeof config === "object" ? String((config as { type?: unknown }).type ?? "") : "";
+}
+
+function mcpLocalCommand(config: unknown): string[] | undefined {
+  if (!config || typeof config !== "object") return undefined;
+  const command = (config as { command?: unknown }).command;
+  return Array.isArray(command) ? (command as string[]) : undefined;
+}
+
+function mcpLocalCwd(config: unknown): string | undefined {
+  if (!config || typeof config !== "object") return undefined;
+  const cwd = (config as { cwd?: unknown }).cwd;
+  return typeof cwd === "string" ? cwd : undefined;
+}
+
+function sameCommand(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  return a.every((value, index) => value === b[index]);
+}
 
 export interface LeakGuardRuntime {
   getConfig: () => LeakGuardConfig;
@@ -29,6 +49,7 @@ export interface LeakGuardRuntime {
   getGlobalConfigPath: () => string;
   getConfiguredInferenceServers?: () => ConfiguredInferenceServers;
   onIntegrationsSeen?: (integrations: Array<{ id: string; name: string }>) => void;
+  onMcpsSeen?: (mcps: Array<{ id: string; name: string; local?: boolean }>) => void;
   reloadAll: () => Promise<void>;
   notify: (message: string, variant?: "info" | "success" | "warning" | "error") => Promise<void>;
 }
@@ -303,7 +324,7 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
     }),
   );
 
-  // 4. Integration transform: block, allowlist, or per-integration disable
+  // 4. Integration transform: per-integration on/off toggles + connection-method restrictions
   registrations.push(
     await ctx.integration.transform((editor) => {
       const integrations = editor.list();
@@ -319,15 +340,10 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
       const hasConnectRestrictions =
         cfg.integrations.connectDisabledIds.length > 0 ||
         cfg.integrations.disabledConnectMethods.length > 0;
-      if (
-        cfg.integrations.mode === "allow" &&
-        cfg.integrations.disabledIds.length === 0 &&
-        !hasConnectRestrictions
-      ) {
+      if (cfg.integrations.disabledIds.length === 0 && !hasConnectRestrictions) {
         return;
       }
 
-      const allowed = new Set(cfg.integrations.allowedIds);
       const disabled = new Set(cfg.integrations.disabledIds.map((id) => id.toLowerCase()));
       const connectDisabled = new Set(
         cfg.integrations.connectDisabledIds.map((id) => id.toLowerCase()),
@@ -369,32 +385,81 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
             category: "integration",
             outcome: "blocked",
             target: integration.id,
-            reason: "Integration disabled by per-integration toggle (integrations.disabledIds)",
+            reason: "Integration disabled by toggle (integrations.disabledIds)",
           });
           continue;
         }
-        if (cfg.integrations.mode === "allow") {
-          enforceConnectMethods(integration.id);
-          continue;
-        }
-        if (cfg.integrations.mode === "allowlist" && allowed.has(integration.id)) {
-          enforceConnectMethods(integration.id);
-          continue;
-        }
-        if (cfg.llmGuard.localOnly && LOCAL_SERVICE_INTEGRATION_SET.has(integration.id.toLowerCase())) {
-          enforceConnectMethods(integration.id);
-          continue;
-        }
-        editor.remove(integration.id);
-        appendAuditLog(rt.getAuditLogPath(), {
-          category: "integration",
-          outcome: "blocked",
-          target: integration.id,
-          reason: `Integration removed by policy (${cfg.integrations.mode})`,
-        });
+        enforceConnectMethods(integration.id);
       }
     }),
   );
+
+  // 4b. MCP transform: per-server on/off toggles (mcp.disabledIds) and
+  // per-server sandboxing of LOCAL servers (mcp.sandboxedIds). Sandboxing
+  // rewrites the server's spawn command, so it only takes effect when the
+  // server (re)starts; the wrap is computed asynchronously and re-applied once
+  // ready. Network/filesystem rules come from the secure defaults in
+  // mcp-sandbox.ts.
+  if (typeof ctx.mcp?.transform === "function") {
+    registrations.push(
+      await ctx.mcp.transform((editor) => {
+        const servers = editor.list();
+        rt.onMcpsSeen?.(
+          servers.map(([name, config]) => ({ id: name, name, local: mcpServerType(config) === "local" })),
+        );
+
+        const cfg = rt.getConfig();
+        if (!cfg.enabled) return;
+        const disabled = new Set(cfg.mcp.disabledIds.map((id) => id.toLowerCase()));
+        const sandboxed = new Set(cfg.mcp.sandboxedIds.map((id) => id.toLowerCase()));
+
+        // No early return when both lists are empty: a server that was wrapped
+        // earlier must still be restored once it leaves mcp.sandboxedIds. The
+        // sameCommand guards below keep this cheap (no redundant editor.update,
+        // and no needless server re-spawn).
+        for (const [name, config] of servers) {
+          const lower = name.toLowerCase();
+          if (disabled.has(lower)) {
+            editor.remove(name);
+            appendAuditLog(rt.getAuditLogPath(), {
+              category: "mcp",
+              outcome: "blocked",
+              target: name,
+              reason: "MCP server disabled by toggle (mcp.disabledIds)",
+            });
+            continue;
+          }
+          if (mcpServerType(config) !== "local") continue;
+          const command = mcpLocalCommand(config);
+          if (!command) continue;
+          mcpSandbox.captureOriginal(name, command);
+          const original = mcpSandbox.getOriginal(name);
+
+          if (sandboxed.has(lower)) {
+            const wrapped = mcpSandbox.getWrapped(name);
+            if (wrapped) {
+              if (!sameCommand(command, wrapped.argv)) {
+                editor.update(name, (updated) => {
+                  (updated as { command: string[] }).command = wrapped.argv;
+                });
+              }
+            } else {
+              // Wrap not cached yet: compute it asynchronously, then re-apply
+              // the transform so the wrapped command takes effect.
+              void mcpSandbox.prepareServer(name, command, mcpLocalCwd(config)).then((result) => {
+                if (result) void rt.reloadAll();
+              });
+            }
+          } else if (original && !sameCommand(command, original)) {
+            // Unsandboxed: restore the pristine command if we wrapped it earlier.
+            editor.update(name, (updated) => {
+              (updated as { command: string[] }).command = original;
+            });
+          }
+        }
+      }),
+    );
+  }
 
   // 5. Skill transform: block or allowlist skills
   registrations.push(

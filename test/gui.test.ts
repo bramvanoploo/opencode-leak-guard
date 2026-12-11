@@ -461,7 +461,7 @@ describe("gui bundle", () => {
         websearch: { mode: "allow" },
         webfetch: { mode: "allow" },
         references: { mode: "allow" },
-        integrations: { mode: "allow" },
+        integrations: { disabledIds: [] },
         skills: { mode: "allow" },
         push: { mode: "allow" },
         llmGuard: { secretScan: "off", localOnly: false },
@@ -1209,8 +1209,6 @@ describe("gui bundle", () => {
       const mod = loadGui();
       const h = createHarness();
       h.statusPayload.config.integrations = {
-        mode: "allow",
-        allowedIds: [],
         disabledIds: [],
         connectDisabledIds: [],
         disabledConnectMethods: [],
@@ -1218,8 +1216,6 @@ describe("gui bundle", () => {
       h.statusPayload.globalConfig = {
         ...h.statusPayload.config,
         integrations: {
-          mode: "allow",
-          allowedIds: [],
           disabledIds: [],
           connectDisabledIds: [],
           disabledConnectMethods: [],
@@ -1235,8 +1231,8 @@ describe("gui bundle", () => {
 
       // Global tab: toggle context7 OFF -> adds to global disabledIds.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      // Data Leak Rules is collapsed by default; expand it to reach the integration toggles.
-      clickSectionTitle(rawClicks, "Data Leak Rules");
+      // Provider integrations is collapsed by default; expand it to reach the integration toggles.
+      clickSectionTitle(rawClicks, "Provider integrations");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       const globalSwitch = h.renderedUi.find(
@@ -1296,11 +1292,229 @@ describe("gui bundle", () => {
     });
   });
 
+  it("renders MCP server toggles collapsed by default and updates mcp.disabledIds", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableMcpServers = [
+        { id: "exa", name: "exa" },
+        { id: "github", name: "github" },
+      ];
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // MCP servers section is collapsed by default: no toggles render yet.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.equal(
+        h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa"),
+        undefined,
+      );
+
+      clickSectionTitle(rawClicks, "MCP servers");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      const mcpSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa",
+      );
+      assert.ok(mcpSwitch, "MCP server toggle renders after expanding");
+      assert.equal(mcpSwitch.props.checked, true, "MCP servers are on by default");
+
+      (mcpSwitch.props.onChange as (checked: boolean) => void)(false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(h.statusPayload.config.mcp.disabledIds.includes("exa"));
+    });
+  });
+
+  it("turns all MCP servers on or off with the toggle-all buttons", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableMcpServers = [
+        { id: "exa", name: "exa" },
+        { id: "github", name: "github" },
+      ];
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Render once so the collapsible title rows register their click handlers.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "MCP servers");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
+      assert.ok(turnOff, "MCP toggle-all-off button renders");
+      (turnOff.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual([...h.statusPayload.config.mcp.disabledIds].sort(), ["exa", "github"]);
+
+      const turnOn = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all on");
+      assert.ok(turnOn, "MCP toggle-all-on button renders");
+      (turnOn.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(h.statusPayload.config.mcp.disabledIds, []);
+    });
+  });
+
+  it("sandbox toggles render for local MCP servers and update mcp.sandboxedIds", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableMcpServers = [
+        { id: "exa", name: "exa", local: true },
+        { id: "github", name: "github", local: true },
+      ];
+      h.statusPayload.mcpSandbox = { available: true };
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Render once so the collapsible title registers, then expand.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "MCP servers");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      const sandboxSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Sandbox MCP server exa",
+      );
+      assert.ok(sandboxSwitch, "per-server sandbox toggle renders for local servers");
+      assert.equal(sandboxSwitch.props.checked, false, "sandboxes are off by default");
+      assert.equal(sandboxSwitch.props.disabled, false, "sandbox toggle enabled when sandboxing is available");
+
+      (sandboxSwitch.props.onChange as (checked: boolean) => void)(true);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(h.statusPayload.config.mcp.sandboxedIds.includes("exa"));
+
+      // Toggle-all-sandboxes buttons act on the whole local list.
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      const sandboxAll = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props.children === "Sandbox all local servers",
+      );
+      assert.ok(sandboxAll, "sandbox toggle-all-on button renders");
+      (sandboxAll.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual([...h.statusPayload.config.mcp.sandboxedIds].sort(), ["exa", "github"]);
+
+      const sandboxNone = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props.children === "Remove all sandboxes",
+      );
+      assert.ok(sandboxNone, "sandbox toggle-all-off button renders");
+      (sandboxNone.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(h.statusPayload.config.mcp.sandboxedIds, []);
+    });
+  });
+
+  it("turns all integrations on or off, never disabling configured inference servers", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableIntegrations = [
+        { id: "github", name: "github" },
+        { id: "slack", name: "slack" },
+        { id: "ollama", name: "ollama" },
+      ];
+      h.statusPayload.configuredInferenceServers = { providerIds: ["ollama"], baseUrls: [] };
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Render once so the collapsible title rows register their click handlers.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "Provider integrations");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
+      assert.ok(turnOff, "integration toggle-all-off button renders");
+      (turnOff.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      // ollama is a configured inference server, so it stays out of the disabled lists.
+      assert.deepEqual([...h.statusPayload.config.integrations.disabledIds].sort(), ["github", "slack"]);
+      assert.deepEqual([...h.statusPayload.config.integrations.connectDisabledIds].sort(), ["github", "slack"]);
+
+      const turnOn = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all on");
+      assert.ok(turnOn, "integration toggle-all-on button renders");
+      (turnOn.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(h.statusPayload.config.integrations.disabledIds, []);
+      assert.deepEqual(h.statusPayload.config.integrations.connectDisabledIds, []);
+    });
+  });
+
+  it("turns all agent tools on or off with the toggle-all buttons", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableTools = [
+        { id: "websearch", description: "search the web" },
+        { id: "bash", description: "run a shell command" },
+      ];
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Render once so the collapsible title rows register their click handlers.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "Agent tools");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
+      assert.ok(turnOff, "agent tools toggle-all-off button renders");
+      (turnOff.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual([...h.statusPayload.config.agents.disabledTools].sort(), ["bash", "websearch"]);
+
+      const turnOn = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all on");
+      assert.ok(turnOn, "agent tools toggle-all-on button renders");
+      (turnOn.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(h.statusPayload.config.agents.disabledTools, []);
+    });
+  });
+
+  it("turns all connection methods on or off with the toggle-all buttons", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Render once so the collapsible title rows register their click handlers.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "Connection methods");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
+      assert.ok(turnOff, "connection methods toggle-all-off button renders");
+      (turnOff.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(
+        [...h.statusPayload.config.integrations.disabledConnectMethods].sort(),
+        ["command", "env", "external", "key", "oauth"],
+      );
+
+      const turnOn = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all on");
+      assert.ok(turnOn, "connection methods toggle-all-on button renders");
+      (turnOn.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(h.statusPayload.config.integrations.disabledConnectMethods, []);
+    });
+  });
+
   it("shows Modified from preset badge for changed options and renders custom presets on both tabs", async () => {
     await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
-      // Balanced preset has websearch.mode = "block"; change it to "allow" to trigger Modified badge.
+      // Balanced preset has websearch.mode = "prompt"; change it to "allow" to trigger Modified badge.
       h.statusPayload.config.preset = "balanced";
       h.statusPayload.config.websearch.mode = "allow";
       h.statusPayload.globalConfig = {
@@ -1314,6 +1528,15 @@ describe("gui bundle", () => {
           },
         ],
       };
+      // A project-scoped preset lives in the merged config, not the global one.
+      h.statusPayload.config.customPresets = [
+        {
+          id: "custom:project-only",
+          name: "Project Only",
+          description: "Custom saved protection preset.",
+          config: { ...h.statusPayload.config, preset: "custom:project-only" },
+        },
+      ];
 
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
@@ -1327,11 +1550,13 @@ describe("gui bundle", () => {
       );
       assert.ok(globalTree.includes("Modified from preset"));
       assert.ok(globalTree.includes("Team Baseline"));
+      // The global tab lists only global presets.
+      assert.ok(!globalTree.includes("Project Only"));
       assert.ok(globalTree.includes("Save current as preset"));
 
       // When config matches the selected preset exactly, Save current as preset is hidden.
-      h.statusPayload.config.websearch.mode = "block";
-      h.statusPayload.globalConfig!.websearch.mode = "block";
+      h.statusPayload.config.websearch.mode = "prompt";
+      h.statusPayload.globalConfig!.websearch.mode = "prompt";
       const unmodifiedTree = JSON.stringify(
         h.addedSettingsPages[0]!.render({ target: "channel-policies" }),
       );
@@ -1344,6 +1569,8 @@ describe("gui bundle", () => {
       const projectTree = JSON.stringify(h.addedSettingsPages[0]!.render());
       assert.ok(projectTree.includes("Quick Protection Levels"));
       assert.ok(projectTree.includes("Team Baseline"));
+      // The project tab also lists the project-scoped presets from the merged config.
+      assert.ok(projectTree.includes("Project Only"));
     });
   });
 });

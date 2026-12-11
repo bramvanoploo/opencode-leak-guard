@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -18,7 +19,6 @@ export type PresetId = BuiltinPresetId | (string & {});
 export type WebSearchMode = "block" | "prompt" | "allow";
 export type WebFetchMode = "redirect-guard" | "block" | "allow";
 export type ReferencesMode = "block-remote" | "allowlist" | "allow";
-export type IntegrationsMode = "block" | "allowlist" | "allow";
 export type IntegrationConnectMethodType = "oauth" | "key" | "command" | "external" | "env";
 export const INTEGRATION_CONNECT_METHODS: readonly IntegrationConnectMethodType[] = [
   "oauth",
@@ -54,11 +54,13 @@ export interface LeakGuardConfig {
     allowedUrls: string[];
   };
   integrations: {
-    mode: IntegrationsMode;
-    allowedIds: string[];
     disabledIds: string[];
     connectDisabledIds: string[];
     disabledConnectMethods: IntegrationConnectMethodType[];
+  };
+  mcp: {
+    disabledIds: string[];
+    sandboxedIds: string[];
   };
   skills: {
     mode: SkillsMode;
@@ -119,16 +121,17 @@ export const LOCAL_SERVICE_INTEGRATIONS = [
 ] as const;
 
 export const PRESETS: readonly PresetDefinition[] = [
+  // Balanced = low-disruption protections only (guard / ask-first / redact); hard blocks belong to Lockdown.
   {
     id: "balanced",
     name: "Balanced",
     description:
-      "Blocks websearch, remote references, integrations, and push notifications; guards webfetch redirects; blocks secrets in LLM requests.",
+      "Guards web fetches and remote links, asks before each search, and redacts secrets in AI requests and notifications; integrations, skills, and cloud AI stay available.",
     config: {
       enabled: true,
       preset: "balanced",
       websearch: {
-        mode: "block",
+        mode: "prompt",
         blockedTools: [...DEFAULT_BLOCKED_SEARCH_TOOLS],
       },
       webfetch: {
@@ -143,11 +146,13 @@ export const PRESETS: readonly PresetDefinition[] = [
         allowedUrls: [],
       },
       integrations: {
-        mode: "block",
-        allowedIds: [],
         disabledIds: [],
         connectDisabledIds: [],
         disabledConnectMethods: [],
+      },
+      mcp: {
+        disabledIds: [],
+        sandboxedIds: [],
       },
       skills: {
         mode: "allow",
@@ -157,10 +162,10 @@ export const PRESETS: readonly PresetDefinition[] = [
         disabledTools: [],
       },
       push: {
-        mode: "block",
+        mode: "redact",
       },
       llmGuard: {
-        secretScan: "block",
+        secretScan: "redact",
         customPatterns: [],
         localOnly: false,
         allowedProviders: [],
@@ -172,7 +177,7 @@ export const PRESETS: readonly PresetDefinition[] = [
     id: "lockdown",
     name: "Maximum Lockdown",
     description:
-      "Blocks websearch, webfetch, remote references, integrations, skills, and push; requires local/approved LLM endpoints and blocks secrets.",
+      "Blocks websearch, webfetch, remote references, skills, and push; disables every integration connection method; requires local/approved LLM endpoints and blocks secrets.",
     config: {
       enabled: true,
       preset: "lockdown",
@@ -192,11 +197,13 @@ export const PRESETS: readonly PresetDefinition[] = [
         allowedUrls: [],
       },
       integrations: {
-        mode: "block",
-        allowedIds: [],
         disabledIds: [],
         connectDisabledIds: [],
         disabledConnectMethods: [...INTEGRATION_CONNECT_METHODS],
+      },
+      mcp: {
+        disabledIds: [],
+        sandboxedIds: [],
       },
       skills: {
         mode: "block",
@@ -241,11 +248,13 @@ export const PRESETS: readonly PresetDefinition[] = [
         allowedUrls: [],
       },
       integrations: {
-        mode: "allow",
-        allowedIds: [],
         disabledIds: [],
         connectDisabledIds: [],
         disabledConnectMethods: [],
+      },
+      mcp: {
+        disabledIds: [],
+        sandboxedIds: [],
       },
       skills: {
         mode: "allow",
@@ -313,6 +322,165 @@ export function toPresetConfigBody(config: LeakGuardConfig): PresetConfigBody {
   return body;
 }
 
+/**
+ * Validates one custom-preset entry (from a legacy inline array or a preset
+ * file). Returns undefined when the entry is unusable or shadows a built-in.
+ */
+export function normalizeCustomPresetEntry(entry: unknown): CustomPresetDefinition | undefined {
+  if (!isRecord(entry) || typeof entry.name !== "string") return undefined;
+  const name = entry.name.trim();
+  const key = name.toLowerCase();
+  if (!name) return undefined;
+  if (PRESETS.some((p) => p.name.trim().toLowerCase() === key || p.id.toLowerCase() === key)) {
+    return undefined;
+  }
+  const id =
+    typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : makeCustomPresetId(name);
+  const bodyConfig = normalizeConfig(isRecord(entry.config) ? entry.config : {}, {
+    ...createDefaultConfig(),
+    customPresets: [],
+  });
+  bodyConfig.preset = id;
+  return {
+    id,
+    name,
+    ...(typeof entry.description === "string" && entry.description.trim()
+      ? { description: entry.description.trim() }
+      : {}),
+    config: toPresetConfigBody(bodyConfig),
+  };
+}
+
+/**
+ * A preset's own filename: its id's slug, sanitized (lowercase, runs of
+ * non-alphanumerics collapsed to "-"). "custom:my-preset" becomes
+ * "my-preset.leak-guard.json".
+ */
+export function customPresetFileName(id: string): string {
+  const slug = id
+    .replace(/^custom:/i, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `${slug || "preset"}.leak-guard.json`;
+}
+
+/**
+ * Every preset file in a directory, sorted for a stable order. The main
+ * "leak-guard.json" config itself is never a preset file.
+ */
+export function listCustomPresetFiles(dir: string): string[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((name) => name.endsWith(".leak-guard.json") && name !== "leak-guard.json")
+    .sort()
+    .map((name) => join(dir, name));
+}
+
+/**
+ * Finds the preset file in `dir` whose definition carries `id`, returning the
+ * file's actual path. A copied or renamed preset file keeps its id, so delete
+ * must unlink the file it found rather than one derived from the id.
+ */
+export function findCustomPresetFile(
+  dir: string,
+  id: string,
+): { path: string; preset: CustomPresetDefinition } | undefined {
+  for (const path of listCustomPresetFiles(dir)) {
+    try {
+      const preset = normalizeCustomPresetEntry(parseJsonc(readFileSync(path, "utf8")));
+      if (preset && preset.id === id) return { path, preset };
+    } catch {
+      // Skip unreadable files.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Reads and validates every preset file in a directory. Unreadable or invalid
+ * files are skipped; a duplicate id keeps the first sorted file.
+ */
+export function loadCustomPresetFiles(dir: string): CustomPresetDefinition[] {
+  const presets: CustomPresetDefinition[] = [];
+  const seenIds = new Set<string>();
+  for (const path of listCustomPresetFiles(dir)) {
+    try {
+      const preset = normalizeCustomPresetEntry(parseJsonc(readFileSync(path, "utf8")));
+      if (preset && !seenIds.has(preset.id)) {
+        seenIds.add(preset.id);
+        presets.push(preset);
+      }
+    } catch {
+      // Skip unreadable or invalid preset files.
+    }
+  }
+  return presets;
+}
+
+/**
+ * Adds file-backed presets to a raw config payload so a `preset` pointer to one
+ * of them resolves during normalization — normalizeConfig only keeps a preset
+ * id that resolves within the same payload.
+ */
+function withPresetFiles(raw: unknown, presets: readonly CustomPresetDefinition[]): unknown {
+  if (!isRecord(raw) || presets.length === 0) return raw;
+  const inline = Array.isArray(raw.customPresets) ? raw.customPresets : [];
+  return { ...raw, customPresets: [...inline, ...presets] };
+}
+
+/**
+ * Merges preset lists by id; entries from `extra` win on collisions.
+ */
+export function mergeCustomPresetsById(
+  base: readonly CustomPresetDefinition[],
+  extra: readonly CustomPresetDefinition[],
+): CustomPresetDefinition[] {
+  if (extra.length === 0) return [...base];
+  const byId = new Map<string, CustomPresetDefinition>();
+  for (const p of base) byId.set(p.id, p);
+  for (const p of extra) byId.set(p.id, p);
+  return [...byId.values()];
+}
+
+/**
+ * One-time migration of a main config file's legacy inline `customPresets`
+ * array: every valid entry gets its own `<slug>.leak-guard.json` file in
+ * `presetDir`, and the array is removed from the main file. No-op when the
+ * file has no inline list; returns whether anything was migrated.
+ */
+export function migrateInlineCustomPresets(mainPath: string, presetDir: string): boolean {
+  if (!existsSync(mainPath)) return false;
+  let raw: unknown;
+  try {
+    raw = parseJsonc(readFileSync(mainPath, "utf8"));
+  } catch {
+    return false;
+  }
+  if (!isRecord(raw) || !Array.isArray(raw.customPresets)) return false;
+  const byId = new Map<string, CustomPresetDefinition>();
+  for (const entry of raw.customPresets) {
+    const preset = normalizeCustomPresetEntry(entry);
+    if (preset && !byId.has(preset.id)) byId.set(preset.id, preset);
+  }
+  for (const [id, preset] of byId) {
+    const filePath = join(presetDir, customPresetFileName(id));
+    if (!existsSync(filePath)) {
+      writePrivateFileAtomic(filePath, `${JSON.stringify(preset, null, 2)}\n`);
+    }
+  }
+  const next = { ...raw };
+  delete next.customPresets;
+  writePrivateFileAtomic(mainPath, `${JSON.stringify(next, null, 2)}\n`);
+  return true;
+}
+
 export function createDefaultConfig(): LeakGuardConfig {
   const base = PRESETS[0].config;
   return cloneConfig({
@@ -362,11 +530,13 @@ export function cloneConfig(config: LeakGuardConfig): LeakGuardConfig {
       allowedUrls: [...config.references.allowedUrls],
     },
     integrations: {
-      mode: config.integrations.mode,
-      allowedIds: [...config.integrations.allowedIds],
       disabledIds: [...config.integrations.disabledIds],
       connectDisabledIds: [...config.integrations.connectDisabledIds],
       disabledConnectMethods: [...config.integrations.disabledConnectMethods],
+    },
+    mcp: {
+      disabledIds: [...config.mcp.disabledIds],
+      sandboxedIds: [...config.mcp.sandboxedIds],
     },
     skills: {
       mode: config.skills.mode,
@@ -577,31 +747,12 @@ export function normalizeConfig(raw: unknown, base: LeakGuardConfig = createDefa
     const seenNames = new Set<string>();
     const normalizedPresets: CustomPresetDefinition[] = [];
     for (const entry of raw.customPresets) {
-      if (!isRecord(entry) || typeof entry.name !== "string") continue;
-      const name = entry.name.trim();
-      const key = name.toLowerCase();
-      if (!name || seenNames.has(key)) continue;
-      if (PRESETS.some((p) => p.name.trim().toLowerCase() === key || p.id.toLowerCase() === key)) {
-        continue;
-      }
+      const preset = normalizeCustomPresetEntry(entry);
+      if (!preset) continue;
+      const key = preset.name.toLowerCase();
+      if (seenNames.has(key)) continue;
       seenNames.add(key);
-      const id =
-        typeof entry.id === "string" && entry.id.trim()
-          ? entry.id.trim()
-          : makeCustomPresetId(name);
-      const bodyConfig = normalizeConfig(isRecord(entry.config) ? entry.config : {}, {
-        ...createDefaultConfig(),
-        customPresets: [],
-      });
-      bodyConfig.preset = id;
-      normalizedPresets.push({
-        id,
-        name,
-        ...(typeof entry.description === "string" && entry.description.trim()
-          ? { description: entry.description.trim() }
-          : {}),
-        config: toPresetConfigBody(bodyConfig),
-      });
+      normalizedPresets.push(preset);
     }
     if (normalizedPresets.length > 0) {
       next.customPresets = normalizedPresets;
@@ -650,12 +801,6 @@ export function normalizeConfig(raw: unknown, base: LeakGuardConfig = createDefa
   }
 
   if (isRecord(raw.integrations)) {
-    next.integrations.mode = asEnum(
-      raw.integrations.mode,
-      ["block", "allowlist", "allow"],
-      next.integrations.mode,
-    );
-    next.integrations.allowedIds = asStringArray(raw.integrations.allowedIds, next.integrations.allowedIds);
     next.integrations.disabledIds = asStringArray(raw.integrations.disabledIds, next.integrations.disabledIds);
     next.integrations.connectDisabledIds = asStringArray(
       raw.integrations.connectDisabledIds,
@@ -667,6 +812,11 @@ export function normalizeConfig(raw: unknown, base: LeakGuardConfig = createDefa
     ).filter((m): m is IntegrationConnectMethodType =>
       (INTEGRATION_CONNECT_METHODS as readonly string[]).includes(m),
     );
+  }
+
+  if (isRecord(raw.mcp)) {
+    next.mcp.disabledIds = asStringArray(raw.mcp.disabledIds, next.mcp.disabledIds);
+    next.mcp.sandboxedIds = asStringArray(raw.mcp.sandboxedIds, next.mcp.sandboxedIds);
   }
 
   if (isRecord(raw.skills)) {
@@ -710,6 +860,7 @@ const PROJECT_OVERRIDE_SECTIONS = [
   "webfetch",
   "references",
   "integrations",
+  "mcp",
   "skills",
   "agents",
   "push",
@@ -717,15 +868,34 @@ const PROJECT_OVERRIDE_SECTIONS = [
 ] as const;
 
 /**
+ * The custom presets the project file itself defines (empty when it defines no
+ * list of its own).
+ */
+export function readProjectCustomPresets(projectRaw: unknown): CustomPresetDefinition[] {
+  if (!isRecord(projectRaw) || !Array.isArray(projectRaw.customPresets)) return [];
+  return normalizeConfig(projectRaw, createDefaultConfig()).customPresets ?? [];
+}
+
+/**
  * Merges a project-level config onto the global config. Every option the
  * project sets wins; options it leaves unset fall back to the global value.
+ * Custom presets are the one union: a project file with its own `customPresets`
+ * keeps the global ones usable alongside it (deduped by id, project wins), so
+ * committed project presets never hide global presets and vice versa.
  */
 export function mergeProjectConfigSafely(
   globalCfg: LeakGuardConfig,
   projectRaw: unknown,
   _warnings: string[] = [],
 ): LeakGuardConfig {
-  return normalizeConfig(projectRaw, globalCfg);
+  const merged = normalizeConfig(projectRaw, globalCfg);
+  if (isRecord(projectRaw) && Array.isArray(projectRaw.customPresets)) {
+    const byId = new Map<string, CustomPresetDefinition>();
+    for (const p of globalCfg.customPresets ?? []) byId.set(p.id, p);
+    for (const p of merged.customPresets ?? []) byId.set(p.id, p);
+    merged.customPresets = [...byId.values()];
+  }
+  return merged;
 }
 
 export interface LoadedLeakGuardConfig {
@@ -753,24 +923,41 @@ export function loadLeakGuardConfig(
   if (existsSync(paths.globalConfigPath)) {
     try {
       const parsed = readJsoncFile(paths.globalConfigPath);
-      config = normalizeConfig(parsed, config);
+      // Preset files sit next to the global config and join the payload so a
+      // preset pointer to a file-backed preset resolves while normalizing.
+      config = normalizeConfig(
+        withPresetFiles(parsed, loadCustomPresetFiles(paths.globalDir)),
+        config,
+      );
     } catch (error) {
       configError = `Failed to parse ${paths.globalConfigPath}: ${error instanceof Error ? error.message : String(error)}`;
     }
+  } else {
+    // Preset files without a main config still count.
+    const files = loadCustomPresetFiles(paths.globalDir);
+    if (files.length > 0) config.customPresets = files;
   }
 
   if (isRecord(pluginOptions)) {
     config = normalizeConfig(pluginOptions, config);
   }
 
-  if (config.loadProjectConfig && existsSync(paths.projectConfigPath)) {
-    try {
-      const projectRaw = readJsoncFile(paths.projectConfigPath);
-      config = mergeProjectConfigSafely(config, projectRaw, warnings);
-    } catch (error) {
-      warnings.push(
-        `Failed to parse ${paths.projectConfigPath}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+  if (config.loadProjectConfig) {
+    const projectFilePresets = loadCustomPresetFiles(dirname(paths.projectConfigPath));
+    if (existsSync(paths.projectConfigPath)) {
+      try {
+        const projectRaw = readJsoncFile(paths.projectConfigPath);
+        // Project preset files join the payload the same way
+        // (mergeProjectConfigSafely unions them with the global list).
+        config = mergeProjectConfigSafely(config, withPresetFiles(projectRaw, projectFilePresets), warnings);
+      } catch (error) {
+        warnings.push(
+          `Failed to parse ${paths.projectConfigPath}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } else if (projectFilePresets.length > 0) {
+      // Preset files without a project main config still count.
+      config.customPresets = mergeCustomPresetsById(config.customPresets ?? [], projectFilePresets);
     }
   }
 
@@ -809,7 +996,12 @@ export function writePrivateFileAtomic(filePath: string, content: string): void 
 }
 
 export function saveLeakGuardConfig(filePath: string, config: LeakGuardConfig): void {
+  // Legacy inline presets in the existing file migrate to their own files first,
+  // so stripping the list below never loses data. Presets live in per-preset
+  // files only — the main config never carries a `customPresets` array.
+  migrateInlineCustomPresets(filePath, dirname(filePath));
   const normalized = normalizeConfig(config);
+  delete normalized.customPresets;
   writePrivateFileAtomic(filePath, `${JSON.stringify(normalized, null, 2)}\n`);
 }
 
@@ -823,15 +1015,46 @@ export function loadGlobalOnlyLeakGuardConfig(
   if (existsSync(paths.globalConfigPath)) {
     try {
       const parsed = readJsoncFile(paths.globalConfigPath);
-      config = normalizeConfig(parsed, config);
+      // Preset files sit next to the global config and join the payload so a
+      // preset pointer to a file-backed preset resolves while normalizing.
+      config = normalizeConfig(
+        withPresetFiles(parsed, loadCustomPresetFiles(paths.globalDir)),
+        config,
+      );
     } catch {
       // ignore; loadLeakGuardConfig reports configError
     }
+  } else {
+    // Preset files without a main config still count.
+    const files = loadCustomPresetFiles(paths.globalDir);
+    if (files.length > 0) config.customPresets = files;
   }
   if (isRecord(pluginOptions)) {
     config = normalizeConfig(pluginOptions, config);
   }
   return config;
+}
+
+/**
+ * Every custom preset visible from a project scope: the global list (inline +
+ * files) plus the project's own inline and file-backed presets, deduped by id.
+ */
+export function loadProjectVisibleCustomPresets(
+  globalCfg: LeakGuardConfig,
+  projectConfigPath: string,
+): CustomPresetDefinition[] {
+  let presets = globalCfg.customPresets ?? [];
+  try {
+    if (existsSync(projectConfigPath)) {
+      presets = mergeCustomPresetsById(
+        presets,
+        readProjectCustomPresets(parseJsonc(readFileSync(projectConfigPath, "utf8"))),
+      );
+    }
+  } catch {
+    // Unreadable project config: global presets only.
+  }
+  return mergeCustomPresetsById(presets, loadCustomPresetFiles(dirname(projectConfigPath)));
 }
 
 /**
@@ -868,9 +1091,17 @@ export function getLeakGuardProjectOverrideKeys(
     if (!isRecord(raw)) return [];
     const globalNorm = normalizeConfig(globalConfig);
     const merged = mergeProjectConfigSafely(globalNorm, raw);
+    // File-backed project presets count too: resolve the project's preset
+    // against them so a project-scope preset shows up as a preset override.
+    const filePresets = loadCustomPresetFiles(dirname(projectConfigPath));
+    const visible = mergeCustomPresetsById(merged.customPresets ?? [], filePresets);
+    const activePreset =
+      typeof raw.preset === "string" && getPresetById(raw.preset, visible)
+        ? raw.preset
+        : merged.preset;
     const keys: string[] = [];
     // enabled is a legitimate per-project choice but is deliberately not counted as an override.
-    if (merged.preset !== globalNorm.preset) keys.push("preset");
+    if (activePreset !== globalNorm.preset) keys.push("preset");
     for (const [section, secOut] of Object.entries(effectiveProjectOverrides(globalNorm, merged))) {
       for (const key of Object.keys(secOut)) keys.push(`${section}.${key}`);
     }
@@ -912,6 +1143,10 @@ export function saveProjectLeakGuardOverrides(
   // global, so enabling the project while global is on is a real, persistent one.
   if (forceEnabled || nextConfig.enabled !== globalNorm.enabled) out.enabled = nextConfig.enabled;
   if (nextConfig.preset !== globalNorm.preset) out.preset = nextConfig.preset;
+
+  // customPresets never live in the main config file anymore: legacy inline
+  // entries in the existing file migrate to their own preset files first.
+  migrateInlineCustomPresets(filePath, dirname(filePath));
 
   const content = `${JSON.stringify(out, null, 2)}\n`;
   if (existsSync(filePath)) {

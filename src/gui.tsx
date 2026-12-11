@@ -25,7 +25,6 @@ import {
   getPresetById,
   INTEGRATION_CONNECT_METHODS,
   isRecord,
-  LOCAL_SERVICE_INTEGRATIONS,
   PRESETS,
   type CustomPresetDefinition,
   type IntegrationConnectMethodType,
@@ -38,13 +37,12 @@ import {
   LeakGuardRpc,
   parseListInput,
   type AvailableIntegrationInfo,
+  type AvailableMcpServerInfo,
   type LeakGuardActionResult,
   type LeakGuardLogsPayload,
   type LeakGuardStatusPayload,
   type LeakGuardToolInfo,
 } from "./rpc.js";
-
-const LOCAL_SERVICE_SET = new Set<string>(LOCAL_SERVICE_INTEGRATIONS);
 
 const CONNECT_METHOD_META: ReadonlyArray<{
   type: IntegrationConnectMethodType;
@@ -97,9 +95,7 @@ function isIntegrationAllowedInScope(
   const lower = id.toLowerCase();
   if (configuredProviderIds.has(lower)) return true;
   if (config.integrations.disabledIds.some((d) => d.toLowerCase() === lower)) return false;
-  if (config.integrations.mode === "allow") return true;
-  if (config.integrations.mode === "allowlist") return config.integrations.allowedIds.includes(id);
-  return config.llmGuard.localOnly && LOCAL_SERVICE_SET.has(lower);
+  return true;
 }
 
 const LEAK_GUARD_LINKS: ReadonlyArray<{
@@ -133,7 +129,7 @@ const LEAK_GUARD_LINKS: ReadonlyArray<{
 ];
 
 const PRESET_COPY: Record<PresetId, string> = {
-  balanced: "Blocks web search, remote links, integrations & push; guards web fetches and blocks secret leaks.",
+  balanced: "Guards web fetches & remote links, asks before searches, and hides secrets — integrations, skills & cloud AI stay usable.",
   lockdown: "Blocks all web access and external links, and requires local or approved AI servers only.",
   "audit-only": "Allows all tools while still logging activity and checking your OpenCode config for risks.",
 };
@@ -636,7 +632,7 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
 
 type PresetPolicyFields = Pick<
   LeakGuardConfig,
-  "websearch" | "webfetch" | "references" | "integrations" | "skills" | "agents" | "push" | "llmGuard"
+  "websearch" | "webfetch" | "references" | "integrations" | "mcp" | "skills" | "agents" | "push" | "llmGuard"
 >;
 
 // True when two configs differ in any protection policy field (ignores preset/enabled/UI prefs).
@@ -651,11 +647,11 @@ function presetPolicyDiffer(a: PresetPolicyFields, b: PresetPolicyFields): boole
     !sameStringList(a.webfetch.deniedDomains, b.webfetch.deniedDomains) ||
     a.references.mode !== b.references.mode ||
     !sameStringList(a.references.allowedUrls, b.references.allowedUrls) ||
-    a.integrations.mode !== b.integrations.mode ||
-    !sameStringList(a.integrations.allowedIds, b.integrations.allowedIds) ||
     !sameStringList(a.integrations.disabledIds, b.integrations.disabledIds) ||
     !sameStringList(a.integrations.connectDisabledIds, b.integrations.connectDisabledIds) ||
     !sameStringList(a.integrations.disabledConnectMethods, b.integrations.disabledConnectMethods) ||
+    !sameStringList(a.mcp.disabledIds, b.mcp.disabledIds) ||
+    !sameStringList(a.mcp.sandboxedIds, b.mcp.sandboxedIds) ||
     a.skills.mode !== b.skills.mode ||
     !sameStringList(a.skills.allowedIds, b.skills.allowedIds) ||
     !sameStringList(a.agents.disabledTools, b.agents.disabledTools) ||
@@ -1021,6 +1017,8 @@ export default Plugin.define({
     const [connectMethodsOpen, setConnectMethodsOpen] = createSignal(false);
     const [rulesExpanded, setRulesExpanded] = createSignal(false);
     const [aiPrivacyExpanded, setAiPrivacyExpanded] = createSignal(false);
+    const [integrationsExpanded, setIntegrationsExpanded] = createSignal(false);
+    const [mcpExpanded, setMcpExpanded] = createSignal(false);
     const [savePresetOpen, setSavePresetOpen] = createSignal(false);
     const [savePresetName, setSavePresetName] = createSignal("");
     // Redirect-hops field draft: null follows the saved config, a string means mid-edit.
@@ -1029,6 +1027,9 @@ export default Plugin.define({
     const [toolFilter, setToolFilter] = createSignal("");
     const [toolAccessFilter, setToolAccessFilter] = createSignal<"all" | "enabled" | "disabled">("all");
     const [toolSearchFilter, setToolSearchFilter] = createSignal<"all" | "search" | "no-search">("all");
+    const [integrationFilter, setIntegrationFilter] = createSignal("");
+    const [integrationAccessFilter, setIntegrationAccessFilter] = createSignal<"all" | "allowed" | "blocked">("all");
+    const [mcpFilter, setMcpFilter] = createSignal("");
     const [activeTab, setActiveTab] = createSignal<string>("info");
     const [tabStatusState, setTabStatusState] = createSignal<
       { dir: string; state: "loading" | "ok" | "error"; payload?: LeakGuardStatusPayload } | undefined
@@ -1481,6 +1482,18 @@ export default Plugin.define({
         const isSearchLikeTool = (tool: LeakGuardToolInfo): boolean =>
           tool.id.toLowerCase().includes("search") || (tool.description ?? "").toLowerCase().includes("search");
 
+        // Two-button row that turns every item in a toggle list on or off at once.
+        const ToggleAllRow = (p: { onAll: () => void; onNone: () => void; allLabel?: string; noneLabel?: string }) => (
+          <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+            <ctx.ui.Button variant="ghost" size="small" disabled={busy()} onClick={p.onAll}>
+              {p.allLabel ?? "Turn all on"}
+            </ctx.ui.Button>
+            <ctx.ui.Button variant="ghost" size="small" disabled={busy()} onClick={p.onNone}>
+              {p.noneLabel ?? "Turn all off"}
+            </ctx.ui.Button>
+          </div>
+        );
+
         const ToolAccessList = (p: {
           tools: () => LeakGuardToolInfo[];
           disabled: () => string[];
@@ -1488,6 +1501,7 @@ export default Plugin.define({
           showSearch: () => boolean;
           onSetEnabled: (id: string, enabled: boolean) => void;
           onSetSearch: (id: string, search: boolean) => void;
+          onToggleAllEnabled?: (enabled: boolean) => void;
         }) => {
           // Filter + sort in one pass; <For> re-runs this only when a filter,
           // the tool list, or the enabled set actually changes.
@@ -1544,6 +1558,12 @@ export default Plugin.define({
                   />
                 </Show>
               </div>
+              <Show when={p.onToggleAllEnabled}>
+                <ToggleAllRow
+                  onAll={() => p.onToggleAllEnabled!(true)}
+                  onNone={() => p.onToggleAllEnabled!(false)}
+                />
+              </Show>
               <div
                 style={{
                   display: "flex",
@@ -1643,6 +1663,76 @@ export default Plugin.define({
           );
         };
 
+        // Merge seen integrations with any configured-but-not-yet-seen IDs, then
+        // apply the name filter and All/Allowed/Blocked access filter.
+        const visibleIntegrations = (): AvailableIntegrationInfo[] => {
+          const byId = new Map<string, AvailableIntegrationInfo>();
+          for (const item of displayedStatus().availableIntegrations ?? []) {
+            byId.set(item.id, item);
+          }
+          for (const id of [
+            ...cfg().integrations.disabledIds,
+            ...cfg().integrations.connectDisabledIds,
+          ]) {
+            if (!byId.has(id)) {
+              byId.set(id, { id, name: id });
+            }
+          }
+          const q = integrationFilter().trim().toLowerCase();
+          const access = integrationAccessFilter();
+          const providerIds = new Set(
+            (displayedStatus().configuredInferenceServers?.providerIds ?? []).map((p) => p.toLowerCase()),
+          );
+          return Array.from(byId.values())
+            .filter((item) => {
+              if (q && !item.name.toLowerCase().includes(q) && !item.id.toLowerCase().includes(q)) {
+                return false;
+              }
+              if (access !== "all") {
+                const allowed = isIntegrationAllowedInScope(item.id, cfg(), providerIds);
+                if (access === "allowed" && !allowed) return false;
+                if (access === "blocked" && allowed) return false;
+              }
+              return true;
+            })
+            .sort((a, b) => a.name.localeCompare(b.name));
+        };
+
+        const allMcps = (): AvailableMcpServerInfo[] => {
+          const byId = new Map<string, AvailableMcpServerInfo>();
+          for (const item of displayedStatus().availableMcpServers ?? []) {
+            byId.set(item.id, item);
+          }
+          for (const id of cfg().mcp.disabledIds) {
+            if (!byId.has(id)) byId.set(id, { id, name: id });
+          }
+          return Array.from(byId.values());
+        };
+
+        const visibleMcps = (): AvailableMcpServerInfo[] => {
+          const q = mcpFilter().trim().toLowerCase();
+          return allMcps()
+            .filter(
+              (item) =>
+                !q ||
+                item.name.toLowerCase().includes(q) ||
+                item.id.toLowerCase().includes(q),
+            )
+            .sort((a, b) => a.name.localeCompare(b.name));
+        };
+
+        const localMcpIds = (): string[] =>
+          allMcps()
+            .filter((item) => item.local === true)
+            .map((item) => item.id);
+
+        const mcpSandboxAvailable = (): boolean => displayedStatus().mcpSandbox?.available === true;
+
+        const mcpSandboxWarning = (): string | undefined => displayedStatus().mcpSandbox?.warning;
+
+        const isMcpSandboxed = (id: string): boolean =>
+          cfg().mcp.sandboxedIds.some((entry) => entry.toLowerCase() === id.toLowerCase());
+
         const filteredFindings = () => {
           const sev = auditSeverityFilter();
           const q = auditSearch().trim().toLowerCase();
@@ -1673,8 +1763,16 @@ export default Plugin.define({
           );
         };
 
-        const customPresets = (): CustomPresetDefinition[] =>
-          (s().globalConfig?.customPresets ?? cfg().customPresets ?? []);
+        const customPresets = (): CustomPresetDefinition[] => {
+          const global = s().globalConfig?.customPresets ?? cfg().customPresets ?? [];
+          if (!isProjectTab()) return global;
+          // Project tab: union the global list with the merged config's presets
+          // (the project's own committed presets), deduped by id.
+          const byId = new Map<string, CustomPresetDefinition>();
+          for (const p of global) byId.set(p.id, p);
+          for (const p of cfg().customPresets ?? []) byId.set(p.id, p);
+          return [...byId.values()];
+        };
 
         const allPresets = (): Array<{
           id: string;
@@ -2570,7 +2668,7 @@ export default Plugin.define({
                                         id: preset.id,
                                         directories: projects().map((p) => p.directory),
                                       },
-                                      rpcOptions(),
+                                      targetRpcOptions(),
                                     ),
                                   )
                                 }
@@ -2723,251 +2821,6 @@ export default Plugin.define({
 
               <SettingRow
                 ui={ctx.ui}
-                title="External integrations"
-                description="Control third-party service integrations connected to OpenCode."
-                tip="Blocking or allowlisting integrations disconnects unapproved service integrations in OpenCode. Inference servers configured in opencode.json remain accessible."
-                modified={cfg().integrations.mode !== selectedPresetConfig().integrations.mode}
-                divided
-              >
-                <SegmentedControl
-                  ui={ctx.ui}
-                  value={cfg().integrations.mode}
-                  disabled={busy()}
-                  options={[
-                    { value: "block", label: "Block", tone: "safe" },
-                    { value: "allowlist", label: "Allowlist", tone: "caution" },
-                    { value: "allow", label: "Allow", tone: "open" },
-                  ]}
-                  onChange={(v) => updateField((d) => { d.integrations.mode = v; }, "Update integrations mode")}
-                />
-              </SettingRow>
-
-              <Show when={cfg().integrations.mode !== "allow"}>
-                <CalloutBanner
-                  tone="caution"
-                  message={
-                    cfg().integrations.mode === "block"
-                      ? "Blocking external integrations disconnects third-party service integrations in OpenCode (such as GitHub or Linear). Inference servers configured in opencode.json stay accessible."
-                      : "Only integrations listed in Allowed integrations (plus inference servers configured in opencode.json) will remain connected in OpenCode."
-                  }
-                />
-              </Show>
-
-              <Show when={!isProjectTab() && cfg().integrations.mode === "allowlist"}>
-                <RuleList
-                  title="Allowed integrations"
-                  description="Only integrations matching these IDs will be allowed."
-                  modified={!sameStringList(cfg().integrations.allowedIds, selectedPresetConfig().integrations.allowedIds)}
-                  placeholder="e.g. linear or github"
-                  emptyText="No integrations allowed yet"
-                  items={() => cfg().integrations.allowedIds}
-                  onSave={(entries) =>
-                    updateField(
-                      (d) => {
-                        d.integrations.allowedIds = entries;
-                      },
-                      "Update allowed integrations",
-                    )
-                  }
-                />
-              </Show>
-
-              <Show
-                when={
-                  (displayedStatus().availableIntegrations?.length ?? 0) > 0 ||
-                  cfg().integrations.allowedIds.length > 0 ||
-                  cfg().integrations.disabledIds.length > 0 ||
-                  cfg().integrations.connectDisabledIds.length > 0
-                }
-              >
-                <div
-                  style={{
-                    padding: "12px",
-                    "border-radius": "8px",
-                    border: "1px solid var(--border-weak-base)",
-                    background: "var(--surface-base)",
-                    display: "flex",
-                    "flex-direction": "column",
-                    gap: "10px",
-                  }}
-                >
-                  <div style={{ display: "flex", "flex-direction": "column", gap: "2px" }}>
-                    <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
-                      <div style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
-                        Individual integrations
-                      </div>
-                      <Show
-                        when={
-                          !sameStringList(cfg().integrations.disabledIds, selectedPresetConfig().integrations.disabledIds) ||
-                          !sameStringList(cfg().integrations.connectDisabledIds, selectedPresetConfig().integrations.connectDisabledIds)
-                        }
-                      >
-                        <StatusBadge tone="caution" label="Modified from preset" />
-                      </Show>
-                    </div>
-                    <div style={{ "font-size": "11.5px", color: "var(--text-weak)", "line-height": "1.4" }}>
-                      Allow or block specific OpenCode integrations (new integrations appear here automatically).
-                    </div>
-                  </div>
-
-                  <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-                    <For
-                      each={(() => {
-                        const byId = new Map<string, AvailableIntegrationInfo>();
-                        for (const item of displayedStatus().availableIntegrations ?? []) {
-                          byId.set(item.id, item);
-                        }
-                        for (const id of [
-                          ...cfg().integrations.allowedIds,
-                          ...cfg().integrations.disabledIds,
-                          ...cfg().integrations.connectDisabledIds,
-                        ]) {
-                          if (!byId.has(id)) {
-                            byId.set(id, { id, name: id });
-                          }
-                        }
-                        return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
-                      })()}
-                    >
-                    {(item) => {
-                      const configuredProviderIds = () =>
-                        new Set(
-                          (displayedStatus().configuredInferenceServers?.providerIds ?? []).map((p) =>
-                            p.toLowerCase(),
-                          ),
-                        );
-                      const isConfiguredServer = () =>
-                        configuredProviderIds().has(item.id.toLowerCase());
-                      const allowedHere = () =>
-                        isIntegrationAllowedInScope(item.id, cfg(), configuredProviderIds());
-                      const connectAllowedHere = () =>
-                        isIntegrationConnectAllowedInScope(item.id, cfg(), configuredProviderIds());
-                      const switchDisabled = () => busy() || isConfiguredServer();
-                      const connectSwitchDisabled = () => busy() || isConfiguredServer() || !allowedHere();
-
-                      return (
-                        <div
-                          style={{
-                            display: "flex",
-                            "align-items": "center",
-                            "justify-content": "space-between",
-                            gap: "12px",
-                            "padding-top": "8px",
-                            "border-top": "1px solid var(--border-weak-base)",
-                          }}
-                        >
-                          <div style={{ display: "flex", "flex-direction": "column", gap: "2px", "min-width": 0 }}>
-                            <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
-                              <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
-                                {item.name}
-                              </span>
-                              <Show when={item.id !== item.name}>
-                                <span
-                                  style={{
-                                    "font-family": monoFont(),
-                                    "font-size": "10.5px",
-                                    color: "var(--text-weak)",
-                                  }}
-                                >
-                                  {item.id}
-                                </span>
-                              </Show>
-                              <Show when={item.source}>
-                                <span
-                                  style={{
-                                    "font-family": monoFont(),
-                                    "font-size": "10.5px",
-                                    color: "var(--text-weak)",
-                                  }}
-                                >
-                                  ({item.source})
-                                </span>
-                              </Show>
-                            </div>
-                            <div style={{ "font-size": "11px", color: "var(--text-weak)" }}>
-                              {isConfiguredServer()
-                                ? "Configured inference server in opencode.json (always accessible)."
-                                : !allowedHere()
-                                  ? "Blocked in this scope (cannot use or connect)."
-                                  : connectAllowedHere()
-                                    ? "Allowed to use and connect in this scope."
-                                    : "Allowed to use, but new connections are blocked in this scope."}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", "align-items": "center", gap: "12px", "flex-shrink": 0 }}>
-                            <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-                              <span style={{ "font-size": "11px", color: "var(--text-weak)" }}>Use</span>
-                              <ctx.ui.Switch
-                                label={`Allow integration ${item.name}`}
-                                hideLabel
-                                checked={allowedHere()}
-                                disabled={switchDisabled()}
-                                onChange={(checked) => {
-                                  void updateField((d) => {
-                                    const lower = item.id.toLowerCase();
-                                    d.integrations.disabledIds = d.integrations.disabledIds.filter(
-                                      (entry) => entry.toLowerCase() !== lower,
-                                    );
-                                    if (isProjectTab()) {
-                                      if (!checked) {
-                                        d.integrations.disabledIds.push(item.id);
-                                      }
-                                      return;
-                                    }
-                                    if (checked) {
-                                      if (d.integrations.mode === "block") {
-                                        d.integrations.mode = "allowlist";
-                                      }
-                                      if (
-                                        d.integrations.mode === "allowlist" &&
-                                        !d.integrations.allowedIds.includes(item.id)
-                                      ) {
-                                        d.integrations.allowedIds.push(item.id);
-                                      }
-                                    } else {
-                                      if (d.integrations.mode === "allowlist") {
-                                        d.integrations.allowedIds = d.integrations.allowedIds.filter(
-                                          (entry) => entry !== item.id,
-                                        );
-                                      } else if (d.integrations.mode === "allow") {
-                                        d.integrations.disabledIds.push(item.id);
-                                      }
-                                    }
-                                  }, `${checked ? "Allow" : "Block"} integration ${item.name}`);
-                                }}
-                              />
-                            </div>
-                            <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-                              <span style={{ "font-size": "11px", color: "var(--text-weak)" }}>Connect</span>
-                              <ctx.ui.Switch
-                                label={`Allow connecting ${item.name}`}
-                                hideLabel
-                                checked={connectAllowedHere()}
-                                disabled={connectSwitchDisabled()}
-                                onChange={(checked) => {
-                                  void updateField((d) => {
-                                    const lower = item.id.toLowerCase();
-                                    d.integrations.connectDisabledIds = d.integrations.connectDisabledIds.filter(
-                                      (entry) => entry.toLowerCase() !== lower,
-                                    );
-                                    if (!checked) {
-                                      d.integrations.connectDisabledIds.push(item.id);
-                                    }
-                                  }, `${checked ? "Allow" : "Block"} connecting ${item.name}`);
-                                }}
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    }}
-                    </For>
-                  </div>
-                </div>
-              </Show>
-
-              <SettingRow
-                ui={ctx.ui}
                 title="Push notifications"
                 description="Stop private code or API keys from appearing in push notifications."
                 modified={cfg().push.mode !== selectedPresetConfig().push.mode}
@@ -2989,7 +2842,491 @@ export default Plugin.define({
               </Show>
             </SettingsCard>
 
-            {/* 3. Agent tools */}
+            {/* 3. Provider integrations */}
+            <SettingsCard id="integrations">
+              <CardHeader
+                ui={ctx.ui}
+                icon="extensions"
+                title="Provider integrations"
+                description="Turn third-party service integrations on or off."
+                onTitleClick={() => setIntegrationsExpanded((prev) => !prev)}
+                titleExpanded={integrationsExpanded()}
+              />
+              <Show when={integrationsExpanded()}>
+                <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
+
+              <Show
+                when={
+                  (displayedStatus().availableIntegrations?.length ?? 0) > 0 ||
+                  cfg().integrations.disabledIds.length > 0 ||
+                  cfg().integrations.connectDisabledIds.length > 0
+                }
+              >
+                <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                  <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                    <div style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
+                      Integration toggles
+                    </div>
+                    <Show
+                      when={
+                        !sameStringList(cfg().integrations.disabledIds, selectedPresetConfig().integrations.disabledIds) ||
+                        !sameStringList(
+                          cfg().integrations.connectDisabledIds,
+                          selectedPresetConfig().integrations.connectDisabledIds,
+                        )
+                      }
+                    >
+                      <StatusBadge tone="caution" label="Modified from preset" />
+                    </Show>
+                  </div>
+                  <div style={{ "font-size": "11.5px", color: "var(--text-weak)", "line-height": "1.4" }}>
+                    Turn each integration on or off. New integrations appear here automatically.
+                  </div>
+
+                  <div style={{ display: "flex", "align-items": "flex-end", gap: "8px", "flex-wrap": "wrap" }}>
+                    <div style={{ flex: "1 1 180px", "min-width": "0" }}>
+                      <ctx.ui.TextInput
+                        label="Filter integrations"
+                        placeholder="Filter integrations by name"
+                        value={integrationFilter()}
+                        disabled={busy()}
+                        onInput={(v: string) => setIntegrationFilter(v)}
+                      />
+                    </div>
+                    <SegmentedControl
+                      ui={ctx.ui}
+                      value={integrationAccessFilter()}
+                      options={[
+                        { value: "all", label: "All" },
+                        { value: "allowed", label: "Allowed" },
+                        { value: "blocked", label: "Blocked" },
+                      ]}
+                      onChange={(v) => setIntegrationAccessFilter(v)}
+                    />
+                  </div>
+
+                  <ToggleAllRow
+                    onAll={() =>
+                      void updateField((d) => {
+                        d.integrations.disabledIds = [];
+                        d.integrations.connectDisabledIds = [];
+                      }, "Turn on all integrations")
+                    }
+                    onNone={() =>
+                      void updateField((d) => {
+                        // Configured inference servers stay reachable, so they are
+                        // never added to the disabled lists.
+                        const providerIds = new Set(
+                          (displayedStatus().configuredInferenceServers?.providerIds ?? []).map((p) =>
+                            p.toLowerCase(),
+                          ),
+                        );
+                        const ids = new Set<string>();
+                        for (const item of displayedStatus().availableIntegrations ?? []) ids.add(item.id);
+                        for (const id of d.integrations.disabledIds) ids.add(id);
+                        for (const id of d.integrations.connectDisabledIds) ids.add(id);
+                        const blocked = Array.from(ids).filter((id) => !providerIds.has(id.toLowerCase()));
+                        d.integrations.disabledIds = blocked;
+                        d.integrations.connectDisabledIds = blocked;
+                      }, "Turn off all integrations")
+                    }
+                  />
+
+                  <div
+                    style={{
+                      display: "flex",
+                      "align-items": "center",
+                      gap: "10px",
+                      padding: "0 10px",
+                      "font-size": "11px",
+                      "font-weight": 600,
+                      opacity: 0.55,
+                    }}
+                  >
+                    <div style={{ flex: "1" }}>Integration</div>
+                    <div style={{ width: "72px", "flex-shrink": "0", "text-align": "center" }}>Use</div>
+                    <div style={{ width: "72px", "flex-shrink": "0", "text-align": "center" }}>Connect</div>
+                  </div>
+
+                  <div
+                    style={{
+                      "max-height": "260px",
+                      "overflow-y": "auto",
+                      display: "flex",
+                      "flex-direction": "column",
+                      padding: "4px 0",
+                      background: "var(--surface-base)",
+                      border: "1px solid var(--border-weak-base)",
+                      "border-radius": "6px",
+                      "box-sizing": "border-box",
+                    }}
+                  >
+                    <Show
+                      when={visibleIntegrations().length > 0}
+                      fallback={
+                        <div style={{ opacity: 0.6, "font-size": "12px", padding: "6px 10px" }}>
+                          {integrationFilter() || integrationAccessFilter() !== "all"
+                            ? "No integrations match the filter"
+                            : "No integrations available to list"}
+                        </div>
+                      }
+                    >
+                      <For each={visibleIntegrations()}>
+                        {(item) => {
+                          const configuredProviderIds = () =>
+                            new Set(
+                              (displayedStatus().configuredInferenceServers?.providerIds ?? []).map((p) =>
+                                p.toLowerCase(),
+                              ),
+                            );
+                          const isConfiguredServer = () => configuredProviderIds().has(item.id.toLowerCase());
+                          const allowedHere = () => isIntegrationAllowedInScope(item.id, cfg(), configuredProviderIds());
+                          const connectAllowedHere = () =>
+                            isIntegrationConnectAllowedInScope(item.id, cfg(), configuredProviderIds());
+                          const switchDisabled = () => busy() || isConfiguredServer();
+                          const connectSwitchDisabled = () => busy() || isConfiguredServer() || !allowedHere();
+
+                          return (
+                            <div
+                              style={{
+                                display: "flex",
+                                "align-items": "center",
+                                gap: "10px",
+                                padding: "7px 10px",
+                                "border-bottom": "1px solid var(--border-weak-base)",
+                              }}
+                            >
+                              <div style={{ flex: "1", "min-width": 0 }}>
+                                <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                                  <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
+                                    {item.name}
+                                  </span>
+                                  <Show when={item.id !== item.name}>
+                                    <span
+                                      style={{
+                                        "font-family": monoFont(),
+                                        "font-size": "10.5px",
+                                        color: "var(--text-weak)",
+                                      }}
+                                    >
+                                      {item.id}
+                                    </span>
+                                  </Show>
+                                  <Show when={item.source}>
+                                    <span
+                                      style={{
+                                        "font-family": monoFont(),
+                                        "font-size": "10.5px",
+                                        color: "var(--text-weak)",
+                                      }}
+                                    >
+                                      ({item.source})
+                                    </span>
+                                  </Show>
+                                </div>
+                                <div
+                                  style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}
+                                >
+                                  {isConfiguredServer()
+                                    ? "Configured inference server in opencode.json (always accessible)."
+                                    : !allowedHere()
+                                      ? "Blocked in this scope (cannot use or connect)."
+                                      : connectAllowedHere()
+                                        ? "Allowed to use and connect in this scope."
+                                        : "Allowed to use, but new connections are blocked in this scope."}
+                                </div>
+                              </div>
+                              <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
+                                <ctx.ui.Switch
+                                  label={`Allow integration ${item.name}`}
+                                  hideLabel
+                                  checked={allowedHere()}
+                                  disabled={switchDisabled()}
+                                  onChange={(checked) => {
+                                    void updateField((d) => {
+                                      const lower = item.id.toLowerCase();
+                                      d.integrations.disabledIds = d.integrations.disabledIds.filter(
+                                        (entry) => entry.toLowerCase() !== lower,
+                                      );
+                                      if (!checked) {
+                                        d.integrations.disabledIds.push(item.id);
+                                      }
+                                    }, `${checked ? "Allow" : "Block"} integration ${item.name}`);
+                                  }}
+                                />
+                              </div>
+                              <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
+                                <ctx.ui.Switch
+                                  label={`Allow connecting ${item.name}`}
+                                  hideLabel
+                                  checked={connectAllowedHere()}
+                                  disabled={connectSwitchDisabled()}
+                                  onChange={(checked) => {
+                                    void updateField((d) => {
+                                      const lower = item.id.toLowerCase();
+                                      d.integrations.connectDisabledIds = d.integrations.connectDisabledIds.filter(
+                                        (entry) => entry.toLowerCase() !== lower,
+                                      );
+                                      if (!checked) {
+                                        d.integrations.connectDisabledIds.push(item.id);
+                                      }
+                                    }, `${checked ? "Allow" : "Block"} connecting ${item.name}`);
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </Show>
+                  </div>
+                </div>
+              </Show>
+                </div>
+              </Show>
+            </SettingsCard>
+
+            {/* 4. MCP servers */}
+            <SettingsCard id="mcp-servers">
+              <CardHeader
+                ui={ctx.ui}
+                icon="mcp"
+                title="MCP servers"
+                description="Turn MCP servers on or off."
+                badge={
+                  !sameStringList(cfg().mcp.disabledIds, selectedPresetConfig().mcp.disabledIds) ||
+                  !sameStringList(cfg().mcp.sandboxedIds, selectedPresetConfig().mcp.sandboxedIds)
+                    ? { tone: "caution", label: "Modified from preset" }
+                    : undefined
+                }
+                onTitleClick={() => setMcpExpanded((prev) => !prev)}
+                titleExpanded={mcpExpanded()}
+              />
+              <Show when={mcpExpanded()}>
+                <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
+                  <Show
+                    when={
+                      (displayedStatus().availableMcpServers?.length ?? 0) > 0 ||
+                      cfg().mcp.disabledIds.length > 0 ||
+                      cfg().mcp.sandboxedIds.length > 0
+                    }
+                    fallback={
+                      <div style={{ "font-size": "12px", opacity: 0.7 }}>
+                        No MCP servers are configured in opencode.json.
+                      </div>
+                    }
+                  >
+                    <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                      <div style={{ "font-size": "11.5px", color: "var(--text-weak)", "line-height": "1.4" }}>
+                        Turn each MCP server on or off. New servers appear here automatically.
+                      </div>
+
+                      <ctx.ui.TextInput
+                        label="Filter MCP servers"
+                        placeholder="Filter MCP servers by name"
+                        value={mcpFilter()}
+                        disabled={busy()}
+                        onInput={(v: string) => setMcpFilter(v)}
+                      />
+
+                      <ToggleAllRow
+                        onAll={() =>
+                          void updateField((d) => {
+                            d.mcp.disabledIds = [];
+                          }, "Turn on all MCP servers")
+                        }
+                        onNone={() =>
+                          void updateField((d) => {
+                            d.mcp.disabledIds = allMcps().map((s) => s.id);
+                          }, "Turn off all MCP servers")
+                        }
+                      />
+
+                      <div
+                        style={{
+                          display: "flex",
+                          "flex-direction": "column",
+                          gap: "8px",
+                          padding: "12px",
+                          background: "var(--surface-base)",
+                          border: "1px solid var(--border-weak-base)",
+                          "border-radius": "8px",
+                        }}
+                      >
+                        <div>
+                          <div style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
+                            Sandbox local servers
+                          </div>
+                          <div style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.45", "margin-top": "2px" }}>
+                            Run local MCP servers inside an OS-level sandbox. Sandboxed servers can't read your
+                            credentials (~/.ssh, ~/.aws, …) and can only write to a temporary folder; network access
+                            stays unrestricted so they keep working. Remote (URL) servers can't be sandboxed, and
+                            turning a sandbox on or off restarts that server.
+                          </div>
+                        </div>
+                        <Show
+                          when={mcpSandboxAvailable()}
+                          fallback={
+                            <CalloutBanner
+                              tone="caution"
+                              message={mcpSandboxWarning() ?? "Sandboxing is not available on this system."}
+                            />
+                          }
+                        >
+                          <ToggleAllRow
+                            allLabel="Sandbox all local servers"
+                            noneLabel="Remove all sandboxes"
+                            onAll={() =>
+                              void updateField((d) => {
+                                d.mcp.sandboxedIds = localMcpIds();
+                              }, "Sandbox all local MCP servers")
+                            }
+                            onNone={() =>
+                              void updateField((d) => {
+                                d.mcp.sandboxedIds = [];
+                              }, "Remove all MCP server sandboxes")
+                            }
+                          />
+                        </Show>
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          "align-items": "center",
+                          gap: "10px",
+                          padding: "0 10px",
+                          "font-size": "11px",
+                          "font-weight": 600,
+                          opacity: 0.55,
+                        }}
+                      >
+                        <div style={{ flex: "1" }}>Server</div>
+                        <div style={{ width: "72px", "flex-shrink": "0", "text-align": "center" }}>Allow</div>
+                        <Show when={localMcpIds().length > 0}>
+                          <div style={{ width: "72px", "flex-shrink": "0", "text-align": "center" }}>Sandbox</div>
+                        </Show>
+                      </div>
+
+                      <div
+                        style={{
+                          "max-height": "260px",
+                          "overflow-y": "auto",
+                          display: "flex",
+                          "flex-direction": "column",
+                          padding: "4px 0",
+                          background: "var(--surface-base)",
+                          border: "1px solid var(--border-weak-base)",
+                          "border-radius": "6px",
+                          "box-sizing": "border-box",
+                        }}
+                      >
+                        <Show
+                          when={visibleMcps().length > 0}
+                          fallback={
+                            <div style={{ opacity: 0.6, "font-size": "12px", padding: "6px 10px" }}>
+                              No MCP servers match the filter
+                            </div>
+                          }
+                        >
+                          <For each={visibleMcps()}>
+                            {(item) => {
+                              const enabledHere = () =>
+                                !cfg().mcp.disabledIds.some(
+                                  (d) => d.toLowerCase() === item.id.toLowerCase(),
+                                );
+                              return (
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    "align-items": "center",
+                                    gap: "10px",
+                                    padding: "7px 10px",
+                                    "border-bottom": "1px solid var(--border-weak-base)",
+                                  }}
+                                >
+                                  <div style={{ flex: "1", "min-width": 0 }}>
+                                    <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                                      <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
+                                        {item.name}
+                                      </span>
+                                      <Show when={item.id !== item.name}>
+                                        <span
+                                          style={{
+                                            "font-family": monoFont(),
+                                            "font-size": "10.5px",
+                                            color: "var(--text-weak)",
+                                          }}
+                                        >
+                                          {item.id}
+                                        </span>
+                                      </Show>
+                                    </div>
+                                    <div
+                                      style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}
+                                    >
+                                      {enabledHere()
+                                        ? item.local === true && isMcpSandboxed(item.id)
+                                          ? "Enabled and sandboxed in this scope."
+                                          : "Enabled in this scope."
+                                        : "Disabled in this scope (its tools are unavailable)."}
+                                    </div>
+                                  </div>
+                                  <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
+                                    <ctx.ui.Switch
+                                      label={`Allow MCP server ${item.name}`}
+                                      hideLabel
+                                      checked={enabledHere()}
+                                      disabled={busy()}
+                                      onChange={(checked) => {
+                                        void updateField((d) => {
+                                          const lower = item.id.toLowerCase();
+                                          d.mcp.disabledIds = d.mcp.disabledIds.filter(
+                                            (entry) => entry.toLowerCase() !== lower,
+                                          );
+                                          if (!checked) {
+                                            d.mcp.disabledIds.push(item.id);
+                                          }
+                                        }, `${checked ? "Allow" : "Block"} MCP server ${item.name}`);
+                                      }}
+                                    />
+                                  </div>
+                                  <Show when={localMcpIds().length > 0}>
+                                    <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
+                                      <Show when={item.local === true}>
+                                        <ctx.ui.Switch
+                                          label={`Sandbox MCP server ${item.name}`}
+                                          hideLabel
+                                          checked={isMcpSandboxed(item.id)}
+                                          disabled={busy() || !mcpSandboxAvailable()}
+                                          onChange={(checked) => {
+                                            void updateField((d) => {
+                                              const lower = item.id.toLowerCase();
+                                              d.mcp.sandboxedIds = d.mcp.sandboxedIds.filter(
+                                                (entry) => entry.toLowerCase() !== lower,
+                                              );
+                                              if (checked) {
+                                                d.mcp.sandboxedIds.push(item.id);
+                                              }
+                                            }, `${checked ? "Sandbox" : "Unsandbox"} MCP server ${item.name}`);
+                                          }}
+                                        />
+                                      </Show>
+                                    </div>
+                                  </Show>
+                                </div>
+                              );
+                            }}
+                          </For>
+                        </Show>
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+              </Show>
+            </SettingsCard>
+
+            {/* 5. Agent tools */}
             <SettingsCard id="agent-tools">
               <CardHeader
                 ui={ctx.ui}
@@ -3034,12 +3371,22 @@ export default Plugin.define({
                         "Update search tools",
                       )
                     }
+                    onToggleAllEnabled={(enabled) =>
+                      updateField(
+                        (d) => {
+                          // Toggle the Enabled column only; the Search column is a
+                          // classifier, not an on/off access switch.
+                          d.agents.disabledTools = enabled ? [] : toolOptions().map((t) => t.id);
+                        },
+                        enabled ? "Turn on all agent tools" : "Turn off all agent tools",
+                      )
+                    }
                   />
                 </div>
               </Show>
             </SettingsCard>
 
-            {/* 4. Connection methods */}
+            {/* 6. Connection methods */}
             <SettingsCard id="connection-methods">
               <CardHeader
                 ui={ctx.ui}
@@ -3060,6 +3407,18 @@ export default Plugin.define({
               <Show when={connectMethodsOpen()}>
                 <div style={{ "padding-top": "8px" }}>
                   <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                    <ToggleAllRow
+                      onAll={() =>
+                        void updateField((d) => {
+                          d.integrations.disabledConnectMethods = [];
+                        }, "Turn on all connection methods")
+                      }
+                      onNone={() =>
+                        void updateField((d) => {
+                          d.integrations.disabledConnectMethods = CONNECT_METHOD_META.map((m) => m.type);
+                        }, "Turn off all connection methods")
+                      }
+                    />
                     <For each={CONNECT_METHOD_META}>
                       {(method) => {
                         const enabledHere = () =>
@@ -3111,7 +3470,7 @@ export default Plugin.define({
               </Show>
             </SettingsCard>
 
-            {/* 5. AI Privacy & Secret Scanning */}
+            {/* 7. AI Privacy & Secret Scanning */}
             <SettingsCard id="ai-privacy">
               <CardHeader
                 ui={ctx.ui}
@@ -3386,7 +3745,7 @@ export default Plugin.define({
               </Show>
             </SettingsCard>
 
-            {/* 6. OpenCode Security Check (Hardening Audit) */}
+            {/* 8. OpenCode Security Check (Hardening Audit) */}
               <SettingsCard id="security-check">
               <CardHeader
                 ui={ctx.ui}
@@ -3514,7 +3873,7 @@ export default Plugin.define({
               </Show>
             </SettingsCard>
 
-            {/* 7. Activity Log (consistent collapsible card across all 3 plugins) */}
+            {/* 9. Activity Log (consistent collapsible card across all 3 plugins) */}
             <SettingsCard>
               <CardHeader
                 ui={ctx.ui}

@@ -10,7 +10,7 @@ Some OpenCode features are evaluated before plugins load or control background b
 | `share` | `"disabled"` | Prevents uploading session transcripts to a share server (`"manual"` or `"auto"`). |
 | `update` | `"disable"` | Stops background auto-update checks and downloads. |
 | `automations` | `false` | Disables scheduled background automations. |
-| `policies` | Deny rules | Enforces `websearch.use`, `integration.connect`, `integration.use`, `experimental.tool.auto`, and `experimental.permission.save` as `deny`. |
+| `policies` | Deny rules | Enforces `websearch.use` as `deny`. Integration and permission policies are deliberately **not** denied (see the note below). |
 
 In addition, the audit surfaces informational/medium findings when `opencode.json` configures remote `mcp.servers`, external `references`, active `lsp` servers, custom `formatter` commands, `enterprise.url`, or third-party `plugins` outside the companion triad (`opencode-sandbox`, `opencode-mcp-sandbox`, `opencode-leak-guard`).
 
@@ -25,14 +25,13 @@ Running `/leak-lockdown` or **Leak Guard: Harden opencode.json** (slash command,
   "update": "disable",
   "automations": false,
   "policies": [
-    { "action": "websearch.use", "resource": "*", "effect": "deny" },
-    { "action": "integration.connect", "resource": "*", "effect": "deny" },
-    { "action": "integration.use", "resource": "*", "effect": "deny" },
-    { "action": "experimental.tool.auto", "resource": "*", "effect": "deny" },
-    { "action": "experimental.permission.save", "resource": "*", "effect": "deny" }
+    { "action": "websearch.use", "resource": "*", "effect": "deny" }
   ]
 }
 ```
+
+> [!NOTE]
+> `integration.connect` / `integration.use` blanket denies are deliberately **not** written: they strip every provider and model — including your configured and local inference servers — and Leak Guard filters integrations at runtime instead (`integration.transform`, see `documentation/behavior-contract.md`). Likewise, `experimental.tool.auto` / `experimental.permission.save` are left to OpenCode's own auto-approval toggle.
 
 > [!NOTE]
 > Restart OpenCode (and `opencode service restart` if running a background daemon) after hardening `opencode.json` so static boot-time keys take effect.

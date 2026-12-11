@@ -64,6 +64,7 @@
     "prepublishOnly": "npm run all"
   },
   "dependencies": {
+    "@bramvanoploo/sandbox-runtime": "^0.5.2",
     "@opencode/plugin": "^2.4.4"
   },
   "peerDependencies": {

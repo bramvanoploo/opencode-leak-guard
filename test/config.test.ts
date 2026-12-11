@@ -48,6 +48,31 @@ test("countPresetDeviations counts options changed from the named preset", () =>
   assert.equal(countPresetDeviations(many), 3);
 });
 
+test("mcp.sandboxedIds round-trips through normalize, clone, project override, and deviation count", () => {
+  // Default: no servers sandboxed (sandboxing is opt-in).
+  assert.deepEqual(createDefaultConfig().mcp.sandboxedIds, []);
+
+  // normalizeConfig keeps a provided list and defaults a missing one.
+  assert.deepEqual(normalizeConfig({ mcp: { sandboxedIds: ["exa"] } }).mcp.sandboxedIds, ["exa"]);
+  assert.deepEqual(normalizeConfig({}).mcp.sandboxedIds, []);
+
+  // cloneConfig preserves it.
+  const cloned = cloneConfig(createDefaultConfig());
+  cloned.mcp.sandboxedIds = ["exa", "github"];
+  assert.deepEqual(cloneConfig(cloned).mcp.sandboxedIds, ["exa", "github"]);
+
+  // A project override replaces the global sandbox list (field-by-field).
+  const globalCfg = createDefaultConfig();
+  globalCfg.mcp.sandboxedIds = ["exa"];
+  const merged = mergeProjectConfigSafely(globalCfg, { mcp: { sandboxedIds: ["context7"] } });
+  assert.deepEqual(merged.mcp.sandboxedIds, ["context7"]);
+
+  // Changing the sandbox list counts as one preset deviation.
+  const deviated = cloneConfig(createDefaultConfig());
+  deviated.mcp.sandboxedIds = ["exa"];
+  assert.equal(countPresetDeviations(deviated), 1);
+});
+
 test("parseJsonc strips line comments, block comments, and trailing commas", () => {
   const raw = `{
     // line comment
@@ -67,7 +92,8 @@ test("mergeProjectConfigSafely lets project config override global containment",
     websearch: { mode: "allow" },
     webfetch: { mode: "allow", blockPrivateIps: false },
     references: { mode: "allow" },
-    integrations: { mode: "allow" },
+    integrations: { disabledIds: ["proj-off"] },
+    mcp: { disabledIds: ["proj-mcp"] },
     push: { mode: "allow" },
     llmGuard: { secretScan: "off", localOnly: false },
   });
@@ -78,7 +104,8 @@ test("mergeProjectConfigSafely lets project config override global containment",
   assert.equal(merged.webfetch.mode, "allow");
   assert.equal(merged.webfetch.blockPrivateIps, false);
   assert.equal(merged.references.mode, "allow");
-  assert.equal(merged.integrations.mode, "allow");
+  assert.deepEqual(merged.integrations.disabledIds, ["proj-off"]);
+  assert.deepEqual(merged.mcp.disabledIds, ["proj-mcp"]);
   assert.equal(merged.push.mode, "allow");
   assert.equal(merged.llmGuard.secretScan, "off");
   assert.equal(merged.llmGuard.localOnly, false);
@@ -169,7 +196,7 @@ test("mergeProjectConfigSafely lets project config set allow-lists without warni
     {
       webfetch: { allowedDomains: ["example.test"] },
       references: { allowedUrls: ["https://refs.example"] },
-      integrations: { allowedIds: ["some-integration"] },
+      integrations: { disabledIds: ["some-integration"] },
       skills: { allowedIds: ["some-skill"] },
       llmGuard: { allowedBaseUrls: ["http://example.test"], allowedProviders: ["openai"] },
     },
@@ -178,7 +205,7 @@ test("mergeProjectConfigSafely lets project config set allow-lists without warni
   assert.deepEqual(warnings, []);
   assert.deepEqual(merged.webfetch.allowedDomains, ["example.test"]);
   assert.deepEqual(merged.references.allowedUrls, ["https://refs.example"]);
-  assert.deepEqual(merged.integrations.allowedIds, ["some-integration"]);
+  assert.deepEqual(merged.integrations.disabledIds, ["some-integration"]);
   assert.deepEqual(merged.skills.allowedIds, ["some-skill"]);
   assert.deepEqual(merged.llmGuard.allowedBaseUrls, ["http://example.test"]);
   assert.deepEqual(merged.llmGuard.allowedProviders, ["openai"]);
@@ -328,6 +355,84 @@ test("saveProjectLeakGuardOverrides forceEnabled records a matching enabled choi
     assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg, [], true), true);
     const written = JSON.parse(readFileSync(projectPath, "utf8")) as { enabled?: boolean };
     assert.equal(written.enabled, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mergeProjectConfigSafely unions project custom presets with global ones", () => {
+  const globalCfg = createDefaultConfig();
+  globalCfg.customPresets = [
+    {
+      id: "custom:global-one",
+      name: "Global One",
+      config: { ...createDefaultConfig(), preset: "custom:global-one" },
+    },
+  ];
+  const merged = mergeProjectConfigSafely(globalCfg, {
+    customPresets: [
+      {
+        id: "custom:project-one",
+        name: "Project One",
+        config: { ...createDefaultConfig(), preset: "custom:project-one" },
+      },
+    ],
+    preset: "custom:project-one",
+  });
+  // Custom presets are the one union: the project's committed presets stay
+  // alongside the global ones, deduped by id (global first).
+  assert.deepEqual(
+    merged.customPresets?.map((p) => p.id),
+    ["custom:global-one", "custom:project-one"],
+  );
+  assert.equal(merged.preset, "custom:project-one");
+});
+
+test("per-preset files load and legacy inline presets migrate on save", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-proj-presets-"));
+  try {
+    const xdg = join(root, "xdg");
+    const projectDir = join(root, "repo");
+    mkdirSync(join(xdg, "opencode"), { recursive: true });
+    mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+
+    // Legacy global config carrying an inline preset array…
+    writeFileSync(
+      join(xdg, "opencode", "leak-guard.json"),
+      JSON.stringify({
+        preset: "custom:team",
+        customPresets: [
+          { id: "custom:team", name: "Team Baseline", config: { webfetch: { mode: "block" } } },
+        ],
+      }),
+    );
+    // …and a project preset file with no project main config.
+    writeFileSync(
+      join(projectDir, ".opencode", "project-strict.leak-guard.json"),
+      JSON.stringify({
+        id: "custom:project-strict",
+        name: "Project Strict",
+        config: { llmGuard: { secretScan: "block" } },
+      }),
+    );
+
+    const env = { XDG_CONFIG_HOME: xdg };
+    const loaded = loadLeakGuardConfig(projectDir, env);
+    // Both scopes' presets are visible and the pointer resolves to the inline one.
+    assert.equal(loaded.config.customPresets?.length, 2);
+    assert.equal(loaded.config.preset, "custom:team");
+
+    // Saving the global config migrates the legacy inline array into its own
+    // file; the main file never carries a preset list.
+    saveLeakGuardConfig(join(xdg, "opencode", "leak-guard.json"), loaded.config);
+    const globalAfter = JSON.parse(readFileSync(join(xdg, "opencode", "leak-guard.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(globalAfter.customPresets, undefined);
+    assert.equal(globalAfter.preset, "custom:team");
+    const migrated = JSON.parse(
+      readFileSync(join(xdg, "opencode", "team.leak-guard.json"), "utf8"),
+    ) as { id: string; name: string };
+    assert.equal(migrated.id, "custom:team");
+    assert.equal(migrated.name, "Team Baseline");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

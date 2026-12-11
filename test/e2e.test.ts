@@ -974,3 +974,131 @@ test("E2E: custom presets enforce unique names and apply across global and proje
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("E2E: project-scope custom presets get their own file and are reused", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-proj-preset-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+  const projectConfigPath = join(projectDir, ".opencode", "leak-guard.json");
+  const presetFilePath = join(projectDir, ".opencode", "project-strict.leak-guard.json");
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanup = await (
+      plugin as unknown as { setup: (c: unknown) => Promise<(() => Promise<void>) | void> }
+    ).setup(mock.ctx);
+
+    try {
+      const rpc = mock.getRpc();
+
+      // Save a preset from the project scope: it lands in its own file in the
+      // project's .opencode/ folder (committable, copyable between projects),
+      // not in the global config and not as an inline array.
+      const base = ((await rpc.status({})) as LeakGuardStatusPayload).config;
+      base.webfetch.mode = "block";
+      const saved = (await rpc.saveCustomPreset({
+        name: "Project Strict",
+        config: base,
+        scope: "project",
+      })) as LeakGuardActionResult;
+      assert.equal(saved.ok, true);
+      assert.equal(saved.status.globalConfig?.customPresets?.length ?? 0, 0);
+      assert.equal(existsSync(presetFilePath), true);
+      const presetFile = JSON.parse(readFileSync(presetFilePath, "utf8")) as {
+        id: string;
+        name: string;
+      };
+      assert.equal(presetFile.name, "Project Strict");
+      const projRaw = JSON.parse(readFileSync(projectConfigPath, "utf8")) as {
+        preset?: string;
+        customPresets?: unknown;
+      };
+      assert.equal(projRaw.customPresets, undefined);
+      assert.equal(projRaw.preset, presetFile.id);
+      // The merged status sees the project preset and selects it.
+      assert.equal(saved.status.config.customPresets?.length, 1);
+      assert.equal(saved.status.config.preset, presetFile.id);
+
+      // Names stay unique across scopes: the global save collides with the project one.
+      const dupGlobal = (await rpc.saveCustomPreset({
+        name: "Project Strict",
+        config: base,
+        scope: "global",
+      })) as LeakGuardActionResult;
+      assert.equal(dupGlobal.ok, false);
+      assert.match(dupGlobal.message, /already exists/i);
+
+      // Apply the project preset after switching the project to a built-in.
+      await rpc.applyPreset({ preset: "audit-only", scope: "project" });
+      const applied = (await rpc.applyPreset({
+        preset: presetFile.id,
+        scope: "project",
+      })) as LeakGuardActionResult;
+      assert.equal(applied.ok, true);
+      assert.equal(applied.status.config.webfetch.mode, "block");
+
+      // A policy rewrite at project scope keeps the preset file intact.
+      const merged = ((await rpc.status({})) as LeakGuardStatusPayload).config;
+      merged.llmGuard.secretScan = "off";
+      const updated = (await rpc.updateConfig({ config: merged, scope: "project" })) as LeakGuardActionResult;
+      assert.equal(updated.ok, true);
+      assert.equal(existsSync(presetFilePath), true);
+      const projRaw2 = JSON.parse(readFileSync(projectConfigPath, "utf8")) as {
+        llmGuard?: { secretScan?: string };
+      };
+      assert.equal(projRaw2.llmGuard?.secretScan, "off");
+
+      // Deleting the project preset removes its file; the project inherits the global preset.
+      const deleted = (await rpc.deleteCustomPreset({
+        id: presetFile.id,
+        directories: [projectDir],
+      })) as LeakGuardActionResult;
+      assert.equal(deleted.ok, true);
+      assert.equal(existsSync(presetFilePath), false);
+      const projRaw3 = JSON.parse(readFileSync(projectConfigPath, "utf8")) as {
+        preset?: string;
+      };
+      assert.equal(projRaw3.preset, undefined);
+      // The global config was never touched.
+      assert.equal(deleted.status.globalConfig?.preset, "balanced");
+      assert.equal(deleted.status.config.preset, "balanced");
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("E2E: deleting a preset whose file was renamed still works", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-renamed-preset-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+  const presetFilePath = join(projectDir, ".opencode", "copied-from-another-project.leak-guard.json");
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanup = await (
+      plugin as unknown as { setup: (c: unknown) => Promise<(() => Promise<void>) | void> }
+    ).setup(mock.ctx);
+
+    try {
+      const rpc = mock.getRpc();
+      // A preset file copied under a name that does not match its id's slug.
+      mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+      writeFileSync(
+        presetFilePath,
+        JSON.stringify({ id: "custom:weird", name: "Weird", config: { webfetch: { mode: "block" } } }),
+      );
+
+      const deleted = (await rpc.deleteCustomPreset({ id: "custom:weird", directories: [projectDir] })) as LeakGuardActionResult;
+      assert.equal(deleted.ok, true);
+      assert.match(deleted.message, /Weird/);
+      assert.equal(existsSync(presetFilePath), false);
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, statSync, unlinkSync, watch, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { Plugin } from "@opencode/plugin";
@@ -16,6 +16,8 @@ import { createPluginUpdateTracker, UPDATE_CHECK_INTERVAL_MS } from "./plugin-up
 import {
   applyPresetToConfig,
   cloneConfig,
+  customPresetFileName,
+  findCustomPresetFile,
   findPresetByName,
   getConfigPaths,
   getLeakGuardProjectEnabled,
@@ -24,16 +26,21 @@ import {
   isRecord,
   type CustomPresetDefinition,
   type LeakGuardConfig,
+  listCustomPresetFiles,
+  loadCustomPresetFiles,
   loadGlobalOnlyLeakGuardConfig,
   loadLeakGuardConfig,
+  loadProjectVisibleCustomPresets,
   makeCustomPresetId,
   mergeProjectConfigSafely,
+  migrateInlineCustomPresets,
   normalizeConfig,
   parseJsonc,
   resetProjectLeakGuardOverrides,
   saveLeakGuardConfig,
   saveProjectLeakGuardOverrides,
   toPresetConfigBody,
+  writePrivateFileAtomic,
 } from "./config.js";
 import {
   areConfiguredInferenceServersEqual,
@@ -41,6 +48,7 @@ import {
   type ConfiguredInferenceServers,
 } from "./inference-servers.js";
 import { registerLeakGuardHooks } from "./hooks.js";
+import * as mcpSandbox from "./mcp-sandbox.js";
 import {
   applyHardenedOpenCodeConfig,
   auditOpenCodeConfigs,
@@ -50,6 +58,7 @@ import {
 import {
   LeakGuardRpc,
   type AvailableIntegrationInfo,
+  type AvailableMcpServerInfo,
   type LeakGuardStatusPayload,
   type LeakGuardToolInfo,
 } from "./rpc.js";
@@ -69,6 +78,14 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
     async setup(ctx: PluginContext) {
       const defaultCwd = ctx.location.directory || process.cwd();
       let loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+      // One-time migration: legacy inline customPresets move into their own
+      // <slug>.leak-guard.json files so every preset has a single file.
+      if (
+        migrateInlineCustomPresets(loaded.paths.globalConfigPath, loaded.paths.globalDir) ||
+        migrateInlineCustomPresets(loaded.paths.projectConfigPath, dirname(loaded.paths.projectConfigPath))
+      ) {
+        loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+      }
       let currentConfig = loaded.config;
       let configuredInferenceServers: ConfiguredInferenceServers = loadConfiguredInferenceServers(
         loaded.paths.openCodeGlobalConfigPath,
@@ -77,6 +94,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
       let stateQueue: Promise<void> = Promise.resolve();
       let disposed = false;
       let seenIntegrations: AvailableIntegrationInfo[] = [];
+      let seenMcps: AvailableMcpServerInfo[] = [];
 
       const getAvailableIntegrations = async (): Promise<AvailableIntegrationInfo[]> => {
         const byId = new Map<string, AvailableIntegrationInfo>();
@@ -108,6 +126,39 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           // Ignore integration.list errors in minimal/mocked contexts.
         }
         return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+      };
+
+      // Enumerates MCP servers for the GUI's toggle list. Union the configured
+      // disabled IDs back in: the transform removes disabled servers, but they must
+      // stay visible so the user can toggle them again.
+      const getAvailableMcps = async (
+        config: LeakGuardConfig,
+      ): Promise<AvailableMcpServerInfo[]> => {
+        const byName = new Map<string, AvailableMcpServerInfo>();
+        for (const item of seenMcps) {
+          byName.set(item.id, { ...item });
+        }
+        for (const id of config.mcp.disabledIds) {
+          if (!byName.has(id)) byName.set(id, { id, name: id });
+        }
+        try {
+          const listed = await ctx.mcp?.list?.();
+          if (Array.isArray(listed?.data)) {
+            for (const entry of listed.data) {
+              if (!entry || typeof entry.name !== "string") continue;
+              const existing = byName.get(entry.name);
+              const title = typeof entry.title === "string" && entry.title.trim() ? entry.title : "";
+              byName.set(entry.name, {
+                id: entry.name,
+                name: title || existing?.name || entry.name,
+                ...(existing?.local !== undefined ? { local: existing.local } : {}),
+              });
+            }
+          }
+        } catch {
+          // Ignore mcp.list errors in minimal/mocked contexts.
+        }
+        return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
       };
 
       // Enumerates the agent's registered tools for the GUI's toggle lists. The
@@ -205,6 +256,8 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
             baseUrls: [...configuredInferenceServers.baseUrls],
           },
           availableIntegrations,
+          availableMcpServers: await getAvailableMcps(currentConfig),
+          mcpSandbox: mcpSandbox.getStatus(),
           availableTools,
           audit,
           companions,
@@ -222,6 +275,11 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
       const updateTimer = setInterval(runSilentUpdateCheck, UPDATE_CHECK_INTERVAL_MS);
       updateTimer.unref?.();
 
+      // Report MCP sandbox availability up front (cheap: platform + dependency
+      // check only, no proxy is started). The GUI uses it to enable/disable the
+      // per-server sandbox toggles.
+      void mcpSandbox.probeAvailability().catch(() => {});
+
       const reloadAll = async () => {
         await Promise.all([
           ctx.websearch.reload(),
@@ -231,14 +289,25 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           ctx.skill.reload(),
           ctx.provider.reload(),
           ctx.command.reload(),
+          // Re-apply MCP policies (on/off toggles + sandbox wraps) on config
+          // changes. Best-effort: a failed MCP reload must not fail the whole
+          // reload (and therefore the config save).
+          ...(ctx.mcp?.reload ? [ctx.mcp.reload().catch(() => {})] : []),
         ]);
       };
 
       // The GUI polls status() every 15s; detect out-of-band config file edits
       // (mtime change) and re-apply transforms without a restart.
       let lastConfigStamp: string | null = null;
+      // Preset files count too: copying one into a folder is picked up by the
+      // next status poll without a restart.
       const configStamp = (): string =>
-        [loaded.paths.globalConfigPath, loaded.paths.projectConfigPath]
+        [
+          loaded.paths.globalConfigPath,
+          loaded.paths.projectConfigPath,
+          ...listCustomPresetFiles(loaded.paths.globalDir),
+          ...listCustomPresetFiles(dirname(loaded.paths.projectConfigPath)),
+        ]
           .map((path) => {
             try {
               return String(statSync(path).mtimeMs);
@@ -365,6 +434,9 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         getConfiguredInferenceServers: () => configuredInferenceServers,
         onIntegrationsSeen: (items) => {
           seenIntegrations = items.map((item) => ({ id: item.id, name: item.name }));
+        },
+        onMcpsSeen: (items) => {
+          seenMcps = items.map((item) => ({ id: item.id, name: item.name, local: item.local }));
         },
         reloadAll,
         notify,
@@ -507,7 +579,13 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           const { preset, scope } = input as { preset: string; scope?: "global" | "project" };
           const targetScope = scope === "project" ? "project" : "global";
           const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
-          const customPresets = globalCfg.customPresets ?? [];
+          // Project scope resolves against every visible preset (global and
+          // project preset files plus legacy inline entries) so project-scoped
+          // presets can be applied here too.
+          const customPresets =
+            targetScope === "project"
+              ? loadProjectVisibleCustomPresets(globalCfg, loaded.paths.projectConfigPath)
+              : globalCfg.customPresets ?? [];
           const def = getPresetById(preset, customPresets);
           const next = applyPresetToConfig(baseForScope(targetScope), preset, customPresets);
           if (!def || !next) {
@@ -543,15 +621,24 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
             };
           }
           const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
-          const existingCustom = globalCfg.customPresets ?? [];
-          if (findPresetByName(name, existingCustom)) {
+          const targetScope = scope === "project" ? "project" : "global";
+          if (targetScope === "project" && !globalCfg.loadProjectConfig) {
+            return {
+              ok: false,
+              message: "Project preset not saved — project config loading is disabled globally.",
+              status: await buildStatus(),
+            };
+          }
+          // Names and ids must stay unique across everything the merged view can
+          // see, so two presets never share a name.
+          const visiblePresets = loadProjectVisibleCustomPresets(globalCfg, loaded.paths.projectConfigPath);
+          if (findPresetByName(name, visiblePresets)) {
             return {
               ok: false,
               message: `A preset named "${name}" already exists.`,
               status: await buildStatus(),
             };
           }
-          const targetScope = scope === "project" ? "project" : "global";
           const sourceConfig =
             config !== undefined
               ? normalizeConfig(config, baseForScope(targetScope))
@@ -559,7 +646,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           const baseId = makeCustomPresetId(name);
           let id = baseId;
           let suffix = 2;
-          while (getPresetById(id, existingCustom)) {
+          while (getPresetById(id, visiblePresets)) {
             id = `${baseId}-${suffix++}`;
           }
           const newPreset: CustomPresetDefinition = {
@@ -568,11 +655,45 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
             description: "Custom saved protection preset.",
             config: toPresetConfigBody({ ...sourceConfig, preset: id }),
           };
-          const nextGlobal = cloneConfig(globalCfg);
-          nextGlobal.customPresets = [...existingCustom, newPreset];
-          if (targetScope === "global") {
-            nextGlobal.preset = id;
+          // Every preset gets its own file (<slug>.leak-guard.json) in the
+          // scope's config directory, so presets can be committed and copied
+          // between projects.
+          const presetDir =
+            targetScope === "project" ? dirname(loaded.paths.projectConfigPath) : loaded.paths.globalDir;
+          writePrivateFileAtomic(
+            join(presetDir, customPresetFileName(id)),
+            `${JSON.stringify(newPreset, null, 2)}\n`,
+          );
+          if (targetScope === "project") {
+            // Point the project at the new preset; legacy inline entries migrate
+            // to files first so the main file never carries a preset list.
+            migrateInlineCustomPresets(loaded.paths.projectConfigPath, presetDir);
+            let projectRaw: unknown;
+            try {
+              if (existsSync(loaded.paths.projectConfigPath)) {
+                projectRaw = parseJsonc(readFileSync(loaded.paths.projectConfigPath, "utf8"));
+              }
+            } catch {
+              // Unreadable file; rewrite it with just the pointer.
+            }
+            const nextRaw: Record<string, unknown> = {
+              ...(isRecord(projectRaw) ? projectRaw : {}),
+              preset: id,
+            };
+            writePrivateFileAtomic(loaded.paths.projectConfigPath, `${JSON.stringify(nextRaw, null, 2)}\n`);
+            loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+            currentConfig = loaded.config;
+            lastConfigStamp = configStamp();
+            await reloadAll();
+            return {
+              ok: true,
+              message: `Saved custom preset "${name}" for this project.`,
+              status: await buildStatus(),
+            };
           }
+          const nextGlobal = cloneConfig(globalCfg);
+          nextGlobal.preset = id;
+          // saveLeakGuardConfig strips customPresets — presets live in files only.
           await persistConfig(nextGlobal, "global");
           return {
             ok: true,
@@ -583,62 +704,100 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
         async deleteCustomPreset(input: unknown) {
           const { id, directories } = (input ?? {}) as { id?: unknown; directories?: unknown };
           const targetId = typeof id === "string" ? id.trim() : "";
-          const globalCfg = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
-          const existingCustom = globalCfg.customPresets ?? [];
-          const target = existingCustom.find((p) => p.id === targetId);
-          if (!target) {
+          const projectConfigPath = loaded.paths.projectConfigPath;
+          const projectDir = dirname(projectConfigPath);
+          // Legacy inline presets migrate to their own files first, so deleting
+          // is always a single file removal in either scope.
+          migrateInlineCustomPresets(loaded.paths.globalConfigPath, loaded.paths.globalDir);
+          migrateInlineCustomPresets(projectConfigPath, projectDir);
+
+          const target = findCustomPresetFile(loaded.paths.globalDir, targetId);
+          if (target) {
+            // Load before unlinking: the still-resolvable global config decides
+            // whether the deleted preset was the active one.
+            const globalBefore = loadGlobalOnlyLeakGuardConfig(defaultCwd, env, ctx.options);
+            unlinkSync(target.path);
+            let nextGlobal = cloneConfig(globalBefore);
+            if (nextGlobal.preset === targetId) {
+              // The active preset is gone: fall back to Maximum Lockdown.
+              nextGlobal =
+                applyPresetToConfig(nextGlobal, "lockdown", globalBefore.customPresets ?? []) ?? nextGlobal;
+            }
+            await persistConfig(nextGlobal, "global");
+
+            const candidateDirs = new Set<string>([defaultCwd]);
+            if (Array.isArray(directories)) {
+              for (const dir of directories) {
+                if (typeof dir === "string" && dir.trim()) candidateDirs.add(dir);
+              }
+            }
+            const remainingCustom = loadCustomPresetFiles(loaded.paths.globalDir);
+            const targetBody = JSON.stringify({ ...target.preset.config, enabled: true, preset: "" });
+            for (const dir of candidateDirs) {
+              try {
+                const projPath = getConfigPaths(dir, env).projectConfigPath;
+                if (!existsSync(projPath)) continue;
+                const raw = parseJsonc(readFileSync(projPath, "utf8"));
+                if (!isRecord(raw)) continue;
+                const mergedProj = mergeProjectConfigSafely(nextGlobal, raw);
+                const projBody = JSON.stringify({
+                  ...toPresetConfigBody(mergedProj),
+                  enabled: true,
+                  preset: "",
+                });
+                if (raw.preset === targetId || projBody === targetBody) {
+                  const lockdownProj = applyPresetToConfig(mergedProj, "lockdown", remainingCustom);
+                  if (lockdownProj) {
+                    lockdownProj.enabled = mergedProj.enabled;
+                    saveProjectLeakGuardOverrides(projPath, lockdownProj, nextGlobal);
+                  }
+                }
+              } catch {
+                // Skip unreadable project configs.
+              }
+            }
+
+            loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+            currentConfig = loaded.config;
+            lastConfigStamp = configStamp();
+            await reloadAll();
             return {
-              ok: false,
-              message: "Custom preset not found.",
+              ok: true,
+              message: `Deleted custom preset "${target.preset.name}".`,
               status: await buildStatus(),
             };
           }
-          const remainingCustom = existingCustom.filter((p) => p.id !== targetId);
-          let nextGlobal = cloneConfig(globalCfg);
-          nextGlobal.customPresets = remainingCustom;
-          if (nextGlobal.preset === targetId) {
-            nextGlobal = applyPresetToConfig(nextGlobal, "lockdown", remainingCustom) ?? nextGlobal;
-          }
-          await persistConfig(nextGlobal, "global");
 
-          const candidateDirs = new Set<string>([defaultCwd]);
-          if (Array.isArray(directories)) {
-            for (const dir of directories) {
-              if (typeof dir === "string" && dir.trim()) candidateDirs.add(dir);
-            }
-          }
-          const targetBody = JSON.stringify({ ...target.config, enabled: true, preset: "" });
-          for (const dir of candidateDirs) {
+          const projTarget = findCustomPresetFile(projectDir, targetId);
+          if (projTarget) {
+            unlinkSync(projTarget.path);
+            // With its active preset gone, the project inherits the global one.
             try {
-              const projPath = getConfigPaths(dir, env).projectConfigPath;
-              if (!existsSync(projPath)) continue;
-              const raw = parseJsonc(readFileSync(projPath, "utf8"));
-              if (!isRecord(raw)) continue;
-              const mergedProj = mergeProjectConfigSafely(globalCfg, raw);
-              const projBody = JSON.stringify({
-                ...toPresetConfigBody(mergedProj),
-                enabled: true,
-                preset: "",
-              });
-              if (raw.preset === targetId || projBody === targetBody) {
-                const lockdownProj = applyPresetToConfig(mergedProj, "lockdown", remainingCustom);
-                if (lockdownProj) {
-                  lockdownProj.enabled = mergedProj.enabled;
-                  saveProjectLeakGuardOverrides(projPath, lockdownProj, nextGlobal);
+              if (existsSync(projectConfigPath)) {
+                const raw = parseJsonc(readFileSync(projectConfigPath, "utf8"));
+                if (isRecord(raw) && raw.preset === targetId) {
+                  const nextRaw: Record<string, unknown> = { ...raw };
+                  delete nextRaw.preset;
+                  writePrivateFileAtomic(projectConfigPath, `${JSON.stringify(nextRaw, null, 2)}\n`);
                 }
               }
             } catch {
-              // Skip unreadable project configs.
+              // Unreadable project file; the dangling pointer falls back on load.
             }
+            loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+            currentConfig = loaded.config;
+            lastConfigStamp = configStamp();
+            await reloadAll();
+            return {
+              ok: true,
+              message: `Deleted custom preset "${projTarget.preset.name}" for this project.`,
+              status: await buildStatus(),
+            };
           }
 
-          loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
-          currentConfig = loaded.config;
-          lastConfigStamp = configStamp();
-          await reloadAll();
           return {
-            ok: true,
-            message: `Deleted custom preset "${target.name}".`,
+            ok: false,
+            message: "Custom preset not found.",
             status: await buildStatus(),
           };
         },
@@ -792,6 +951,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
           // Mock/test contexts may return undefined registrations; dispose defensively.
           await (registration as { dispose?: () => Promise<void> } | undefined)?.dispose?.();
         }
+        await mcpSandbox.resetSandbox().catch(() => {});
       };
     },
   });

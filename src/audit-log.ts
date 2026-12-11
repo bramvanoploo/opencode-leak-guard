@@ -19,6 +19,7 @@ export type AuditCategory =
   | "webfetch"
   | "reference"
   | "integration"
+  | "mcp"
   | "skill"
   | "push"
   | "llm-guard"

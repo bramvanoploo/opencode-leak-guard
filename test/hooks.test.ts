@@ -7,6 +7,7 @@ import test from "node:test";
 import { readAuditLogs } from "../src/audit-log.js";
 import { createDefaultConfig } from "../src/config.js";
 import { registerLeakGuardHooks } from "../src/hooks.js";
+import * as mcpSandbox from "../src/mcp-sandbox.js";
 
 test("registerLeakGuardHooks blocks websearch, push, remote references, and LLM secrets", async () => {
   const root = mkdtempSync(join(tmpdir(), "lg-hooks-"));
@@ -14,6 +15,11 @@ test("registerLeakGuardHooks blocks websearch, push, remote references, and LLM 
 
   try {
     const cfg = createDefaultConfig();
+    // Exercise the block path explicitly (the balanced default is now prompt/redact/allow).
+    cfg.websearch.mode = "block";
+    cfg.integrations.disabledIds = ["github"];
+    cfg.push.mode = "block";
+    cfg.llmGuard.secretScan = "block";
     let websearchDefault: unknown = "opencode";
     const removedTools: string[] = [];
     const removedRefs: string[] = [];
@@ -162,9 +168,7 @@ test("registerLeakGuardHooks covers prompt, allowlists, redact, localOnly, and s
     cfg.websearch.mode = "prompt";
     cfg.references = { mode: "allowlist", allowedUrls: ["https://github.com/trusted/"] };
     cfg.integrations = {
-      mode: "allowlist",
-      allowedIds: ["trusted-int"],
-      disabledIds: [],
+      disabledIds: ["evil-int"],
       connectDisabledIds: [],
       disabledConnectMethods: [],
     };
@@ -378,6 +382,7 @@ test("registerLeakGuardHooks covers prompt, allowlists, redact, localOnly, and s
 test("hardened hooks block nested batch, prefix-spoofed URLs, empty baseURL, and undefined /leak-log prompt", async () => {
   const root = mkdtempSync(join(tmpdir(), "leak-guard-hooks-harden-"));
   const cfg = createDefaultConfig();
+  cfg.websearch.mode = "block"; // the nested-batch assertion needs the blocking search mode
   cfg.llmGuard.localOnly = true;
   cfg.llmGuard.allowedBaseUrls = ["http://localhost:11434/v1"];
   cfg.llmGuard.secretScan = "redact";
@@ -676,6 +681,7 @@ test("hooks cover q/pattern queries, scp-style git refs, invalid URLs, and webfe
   const root = mkdtempSync(join(tmpdir(), "lg-hooks-edges-"));
   const auditLogPath = join(root, "audit.jsonl");
   const cfg = createDefaultConfig();
+  cfg.websearch.mode = "block"; // the q/pattern query assertions need the blocking search mode
   cfg.webfetch.mode = "block";
   cfg.references = { mode: "allowlist", allowedUrls: ["%", "https://github.com/trusted/"] };
   cfg.llmGuard.localOnly = true;
@@ -793,6 +799,7 @@ test("registerLeakGuardHooks scans WebSocket frames, webfetch URLs, and websearc
   try {
     const cfg = createDefaultConfig();
     cfg.websearch.mode = "prompt";
+    cfg.llmGuard.secretScan = "block"; // the ws.send assertion needs blocking; the redact part switches below
     const toolHooks: Record<string, (ev: unknown) => Promise<void>> = {};
     const sessionHooks: Record<string, (ev: unknown) => Promise<void>> = {};
 
@@ -1076,6 +1083,7 @@ test("registerLeakGuardHooks guards aisdk.hook('language') doGenerate and doStre
 
   try {
     const cfg = createDefaultConfig();
+    cfg.llmGuard.secretScan = "block"; // the doGenerate assertion needs blocking; the doStream part switches below
     let languageHook: ((ev: unknown) => Promise<void>) | undefined;
 
     const mockCtx = {
@@ -1149,20 +1157,17 @@ test("registerLeakGuardHooks guards aisdk.hook('language') doGenerate and doStre
   }
 });
 
-test("integration.transform allows local service integrations when localOnly is enabled", async () => {
-  const root = mkdtempSync(join(tmpdir(), "lg-hooks-local-int-"));
+test("integration.transform removes only toggle-disabled integrations and keeps configured inference servers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-int-toggle-"));
   const auditLogPath = join(root, "audit.jsonl");
 
   try {
     const cfg = createDefaultConfig();
     cfg.integrations = {
-      mode: "block",
-      allowedIds: [],
-      disabledIds: [],
+      disabledIds: ["github"],
       connectDisabledIds: [],
       disabledConnectMethods: [],
     };
-    cfg.llmGuard.localOnly = true;
 
     let transformFn: ((editor: { list: () => Array<{ id: string }>; remove: (id: string) => void }) => void) | undefined;
 
@@ -1191,6 +1196,7 @@ test("integration.transform allows local service integrations when localOnly is 
       getOpenCodeGlobalPath: () => join(root, "opencode.json"),
       getOpenCodeProjectPath: () => join(root, "proj.json"),
       getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      getConfiguredInferenceServers: () => ({ providerIds: ["ollama"], baseUrls: [] }),
       reloadAll: async () => {},
       notify: async () => {},
     });
@@ -1206,57 +1212,18 @@ test("integration.transform allows local service integrations when localOnly is 
       return removed;
     };
 
-    // localOnly + integrations.mode="block": local services stay, external integrations are removed.
-    assert.deepEqual(
-      runTransform(["ollama", "lmstudio", "llamacpp", "local", "vllm", "localai", "Ollama", "github", "slack"]),
-      ["github", "slack"],
-    );
+    // Pure toggles: only disabledIds are removed. ollama is a configured inference server, so it stays.
+    assert.deepEqual(runTransform(["ollama", "github", "slack"]), ["github"]);
 
-    // localOnly + integrations.mode="allowlist": both local services and allowlisted IDs stay.
-    cfg.integrations = {
-      mode: "allowlist",
-      allowedIds: ["trusted-int"],
-      disabledIds: [],
-      connectDisabledIds: [],
-      disabledConnectMethods: [],
-    };
-    assert.deepEqual(
-      runTransform(["ollama", "trusted-int", "github"]),
-      ["github"],
-    );
-
-    // localOnly=false + integrations.mode="block": ollama is blocked as an integration again.
+    // localOnly no longer affects integrations: with nothing disabled, everything stays.
+    cfg.llmGuard.localOnly = true;
+    cfg.integrations.disabledIds = [];
+    assert.deepEqual(runTransform(["ollama", "github", "slack"]), []);
     cfg.llmGuard.localOnly = false;
-    cfg.integrations = {
-      mode: "block",
-      allowedIds: [],
-      disabledIds: [],
-      connectDisabledIds: [],
-      disabledConnectMethods: [],
-    };
-    assert.deepEqual(
-      runTransform(["ollama", "github"]),
-      ["ollama", "github"],
-    );
-
-    // integrations.mode="allow" + integrations.disabledIds: only disabledIds are removed.
-    cfg.integrations = {
-      mode: "allow",
-      allowedIds: [],
-      disabledIds: ["github"],
-      connectDisabledIds: [],
-      disabledConnectMethods: [],
-    };
-    assert.deepEqual(
-      runTransform(["ollama", "github"]),
-      ["github"],
-    );
 
     // integrations.connectDisabledIds & disabledConnectMethods remove connection methods without removing usable integrations.
     const removedMethods: Array<{ id: string; type: string }> = [];
     cfg.integrations = {
-      mode: "allow",
-      allowedIds: [],
       disabledIds: [],
       connectDisabledIds: ["linear"],
       disabledConnectMethods: ["oauth"],
@@ -1280,6 +1247,157 @@ test("integration.transform allows local service integrations when localOnly is 
       { id: "github", type: "oauth" },
     ]);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mcp.transform removes only toggle-disabled MCP servers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-mcp-"));
+  const auditLogPath = join(root, "audit.jsonl");
+
+  try {
+    const cfg = createDefaultConfig();
+    cfg.mcp.disabledIds = ["exa"];
+
+    let transformFn:
+      | ((editor: { list: () => Array<[string, unknown]>; remove: (name: string) => void }) => void)
+      | undefined;
+
+    const mockCtx = {
+      websearch: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {} },
+      reference: { transform: async () => {} },
+      integration: { transform: async () => {} },
+      mcp: {
+        transform: async (fn: NonNullable<typeof transformFn>) => {
+          transformFn = fn;
+        },
+      },
+      skill: { transform: async () => {} },
+      provider: { transform: async () => {} },
+      experimental: { push: { hook: async () => {} } },
+      session: { hook: async () => {} },
+      command: { transform: async () => {} },
+      aisdk: { hook: async () => {} },
+      permission: { assert: async () => {} },
+    } as unknown as Parameters<typeof registerLeakGuardHooks>[0];
+
+    await registerLeakGuardHooks(mockCtx, {
+      getConfig: () => cfg,
+      setConfig: async () => {},
+      getAuditLogPath: () => auditLogPath,
+      getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+      getOpenCodeProjectPath: () => join(root, "proj.json"),
+      getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      reloadAll: async () => {},
+      notify: async () => {},
+    });
+
+    assert.ok(transformFn);
+
+    // Only the disabled server is removed; enabled servers stay.
+    const removed: string[] = [];
+    transformFn!({
+      list: () => [
+        ["exa", {}],
+        ["github", {}],
+        ["context7", {}],
+      ],
+      remove: (name: string) => removed.push(name),
+    });
+    assert.deepEqual(removed, ["exa"]);
+
+    // Nothing disabled -> nothing removed (all on by default).
+    cfg.mcp.disabledIds = [];
+    const removedNone: string[] = [];
+    transformFn!({
+      list: () => [["exa", {}], ["github", {}]],
+      remove: (name: string) => removedNone.push(name),
+    });
+    assert.deepEqual(removedNone, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mcp.transform sandbox-wraps local servers listed in mcp.sandboxedIds and leaves others alone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-mcp-sandbox-"));
+  const auditLogPath = join(root, "audit.jsonl");
+  mcpSandbox.__resetForTest();
+
+  try {
+    const cfg = createDefaultConfig();
+    cfg.mcp.sandboxedIds = ["exa", "remote-srv"];
+
+    let transformFn: ((editor: unknown) => void) | undefined;
+    const mockCtx = {
+      websearch: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {} },
+      reference: { transform: async () => {} },
+      integration: { transform: async () => {} },
+      mcp: {
+        transform: async (fn: NonNullable<typeof transformFn>) => {
+          transformFn = fn;
+        },
+      },
+      skill: { transform: async () => {} },
+      provider: { transform: async () => {} },
+      experimental: { push: { hook: async () => {} } },
+      session: { hook: async () => {} },
+      command: { transform: async () => {} },
+      aisdk: { hook: async () => {} },
+      permission: { assert: async () => {} },
+    } as unknown as Parameters<typeof registerLeakGuardHooks>[0];
+
+    await registerLeakGuardHooks(mockCtx, {
+      getConfig: () => cfg,
+      setConfig: async () => {},
+      getAuditLogPath: () => auditLogPath,
+      getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+      getOpenCodeProjectPath: () => join(root, "proj.json"),
+      getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      reloadAll: async () => {},
+      notify: async () => {},
+    });
+
+    assert.ok(transformFn);
+
+    // Seed a canned sandbox wrap for the local server "exa" (no real sandbox is
+    // started, so the test never spawns bubblewrap).
+    const wrappedArgv = ["/bin/bash", "-c", "bwrap --ro-bind / / 'npx' '-y' 'exa-mcp'"];
+    mcpSandbox.__seedForTest("exa", { argv: wrappedArgv, env: {} });
+
+    const servers = new Map<string, Record<string, unknown>>([
+      ["exa", { type: "local", command: ["npx", "-y", "exa-mcp"] }],
+      ["github", { type: "local", command: ["node", "gh.js"] }],
+      ["remote-srv", { type: "remote", url: "https://example.com/mcp" }],
+    ]);
+    const editor = {
+      list: () => Array.from(servers.entries()),
+      remove: (name: string) => {
+        servers.delete(name);
+      },
+      update: (name: string, fn: (config: Record<string, unknown>) => void) => {
+        const config = servers.get(name);
+        if (config) fn(config);
+      },
+    };
+
+    transformFn!(editor);
+
+    // exa is local + sandboxed -> spawn command rewritten to the wrapped argv.
+    assert.deepEqual((servers.get("exa") as { command: string[] }).command, wrappedArgv);
+    // github is local but NOT sandboxed -> command untouched.
+    assert.deepEqual((servers.get("github") as { command: string[] }).command, ["node", "gh.js"]);
+    // remote-srv is listed but remote -> never wrapped (no command to rewrite).
+    assert.equal((servers.get("remote-srv") as { command?: string[] }).command, undefined);
+
+    // Unsandbox exa -> the pristine command is restored.
+    cfg.mcp.sandboxedIds = [];
+    transformFn!(editor);
+    assert.deepEqual((servers.get("exa") as { command: string[] }).command, ["npx", "-y", "exa-mcp"]);
+  } finally {
+    mcpSandbox.__resetForTest();
     rmSync(root, { recursive: true, force: true });
   }
 });

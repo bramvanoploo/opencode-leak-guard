@@ -9,12 +9,20 @@ import type {
 import type { PluginUpdateInfo } from "./plugin-updates.js";
 import type { LeakGuardConfig, PresetId } from "./config.js";
 import type { ConfiguredInferenceServers } from "./inference-servers.js";
+import type { McpSandboxStatus } from "./mcp-sandbox.js";
 import type { OpenCodeAuditReport } from "./opencode-audit.js";
 
 export interface AvailableIntegrationInfo {
   id: string;
   name: string;
   source?: string;
+}
+
+export interface AvailableMcpServerInfo {
+  id: string;
+  name: string;
+  /** True when the server is a local (spawned) process; sandboxing applies only to these. */
+  local?: boolean;
 }
 
 export interface LeakGuardToolInfo {
@@ -36,6 +44,8 @@ export interface LeakGuardStatusPayload {
   projectEnabled?: boolean;
   configuredInferenceServers?: ConfiguredInferenceServers;
   availableIntegrations?: AvailableIntegrationInfo[];
+  availableMcpServers?: AvailableMcpServerInfo[];
+  mcpSandbox?: McpSandboxStatus;
   availableTools?: LeakGuardToolInfo[];
   audit: OpenCodeAuditReport;
   companions: Array<
@@ -185,6 +195,48 @@ const STATUS_PAYLOAD_SCHEMA = {
         required: ["id"],
         additionalProperties: false,
       },
+    },
+    availableIntegrations: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          name: { type: "string" },
+          source: { type: "string" },
+        },
+        required: ["id", "name"],
+        additionalProperties: false,
+      },
+    },
+    availableMcpServers: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          name: { type: "string" },
+          local: { type: "boolean" },
+        },
+        required: ["id", "name"],
+        additionalProperties: false,
+      },
+    },
+    mcpSandbox: {
+      type: "object",
+      properties: {
+        available: { type: "boolean" },
+        warning: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    configuredInferenceServers: {
+      type: "object",
+      properties: {
+        providerIds: { type: "array", items: { type: "string" } },
+        baseUrls: { type: "array", items: { type: "string" } },
+      },
+      additionalProperties: false,
     },
     selfUpdate: PLUGIN_UPDATE_INFO_SCHEMA,
   },

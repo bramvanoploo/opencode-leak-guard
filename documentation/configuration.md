@@ -9,9 +9,19 @@
 
 | Preset | Summary |
 | :--- | :--- |
-| `balanced` *(default)* | Blocks `websearch`/`codesearch`, remote `references`, `integrations`, and `push`; guards `webfetch` redirects & private IPs; blocks secrets in outbound LLM payloads. |
-| `lockdown` | Blocks `websearch`, `webfetch`, remote `references`, external `integrations`, non-allowlisted `skills`, and `push`; restricts LLM requests to `localOnly` endpoints (`localhost`, the `127.0.0.0/8` loopback range, `::1`) while allowing local AI service integrations (`ollama`, `lmstudio`, `llamacpp`, `local`, `vllm`, `localai`). |
+| `balanced` *(default)* | Guards `webfetch` redirects & private IPs, blocks remote `references`, asks permission before each `websearch` query, and redacts secrets in LLM payloads & push notifications; `integrations`, `skills`, and cloud AI stay available. |
+| `lockdown` | Blocks `websearch`, `webfetch`, remote `references`, non-allowlisted `skills`, and `push`; disables every integration connection method; restricts LLM requests to `localOnly` endpoints (`localhost`, the `127.0.0.0/8` loopback range, `::1`) while allowing local AI service providers (`ollama`, `lmstudio`, `llamacpp`, `local`, `vllm`, `localai`). |
 | `audit-only` | Disables runtime blocking; keeps `opencode.json` auditing and status reporting active. |
+
+## Custom Presets
+
+When the current config differs from the selected preset, **Save current as preset** appears under **Quick Protection Levels** in **Settings → Leak Guard**. Custom presets:
+
+- each preset gets its own file — `<sanitized-name>.leak-guard.json`, the name lowercased with spaces and other punctuation replaced by `-` (e.g. "My Strict Preset" → `my-strict-preset.leak-guard.json`) — in the config directory of the scope it was saved from: the global `~/.config/opencode/` folder for the Global tab, or the project's `.opencode/` folder for a project tab (so project presets can be committed and reused from the repository, and any preset file can be copied into another project's `.opencode/` folder);
+- need a unique name that does not collide with a built-in preset name or id, nor with a preset in the other scope;
+- saving a config identical to an existing preset is blocked — the GUI offers to **Switch to** the matching preset instead of creating a duplicate;
+- can be deleted from the preset list;
+- the TUI's **Leak Guard: Switch preset** only offers the three built-in presets.
 
 ## Example `leak-guard.json`
 
@@ -23,7 +33,7 @@
   "showHeaderButton": true,
   "loadProjectConfig": true,
   "websearch": {
-    "mode": "block", // "block" | "prompt" | "allow"
+    "mode": "prompt", // "block" | "prompt" | "allow"
     "blockedTools": ["websearch", "codesearch"]
   },
   "webfetch": {
@@ -38,8 +48,13 @@
     "allowedUrls": []
   },
   "integrations": {
-    "mode": "block", // "block" | "allowlist" | "allow"
-    "allowedIds": []
+    "disabledIds": [], // turn specific integrations off (per-integration on/off toggles)
+    "connectDisabledIds": [], // block specific integrations from new connections
+    "disabledConnectMethods": [] // e.g. ["oauth", "env"]
+  },
+  "mcp": {
+    "disabledIds": [], // turn specific MCP servers off (per-server on/off toggles)
+    "sandboxedIds": [] // run specific LOCAL MCP servers in an OS-level sandbox (per-server sandbox toggles)
   },
   "skills": {
     "mode": "allow", // "allow" | "allowlist" | "block"
@@ -49,10 +64,10 @@
     "disabledTools": []
   },
   "push": {
-    "mode": "block" // "block" | "redact" | "allow"
+    "mode": "redact" // "block" | "redact" | "allow"
   },
   "llmGuard": {
-    "secretScan": "block", // "block" | "redact" | "off"
+    "secretScan": "redact", // "block" | "redact" | "off"
     "customPatterns": [],
     "localOnly": false,
     "allowedProviders": [],
@@ -68,12 +83,27 @@
 A repository's `.opencode/leak-guard.json` **fully overrides** the global config for that project. Every option the project sets wins; options it leaves unset fall back to the global value. This includes:
 
 - The master `enabled` flag — a project can turn Leak Guard off for itself even when it is on globally.
-- Containment modes — `websearch.mode`, `webfetch.mode`, `references.mode`, `integrations.mode`, `skills.mode`, `push.mode`, and `llmGuard.secretScan`.
+- Containment modes — `websearch.mode`, `webfetch.mode`, `references.mode`, `skills.mode`, `push.mode`, and `llmGuard.secretScan`.
 - Hardening flags — `webfetch.blockPrivateIps` and `llmGuard.localOnly` can be set per project.
-- Allow-lists — `webfetch.allowedDomains`, `references.allowedUrls`, `integrations.allowedIds`, `skills.allowedIds`, `llmGuard.allowedBaseUrls`, and `llmGuard.allowedProviders` can be set per project.
-- Arrays — `websearch.blockedTools`, `webfetch.deniedDomains`, `agents.disabledTools`, and `llmGuard.customPatterns` are replaced by the project's values, not merged with the global ones. To keep a global entry, list it in the project config as well.
+- Allow-lists — `webfetch.allowedDomains`, `references.allowedUrls`, `skills.allowedIds`, `llmGuard.allowedBaseUrls`, and `llmGuard.allowedProviders` can be set per project.
+- Arrays — `websearch.blockedTools`, `webfetch.deniedDomains`, `integrations.disabledIds`, `integrations.connectDisabledIds`, `integrations.disabledConnectMethods`, `mcp.disabledIds`, `mcp.sandboxedIds`, `agents.disabledTools`, and `llmGuard.customPatterns` are replaced by the project's values, not merged with the global ones. To keep a global entry, list it in the project config as well.
 
-`showBubble`, `showHeaderButton`, and `loadProjectConfig` remain global-only display and master settings.
+`showBubble`, `showHeaderButton`, and `loadProjectConfig` remain global-only. Custom presets can be project-scoped: **Save current as preset** on a project tab writes the preset into its own `<sanitized-name>.leak-guard.json` file in this project's `.opencode/` folder and points `preset` at it, so it can be committed and reused by everyone working on the repository. Project preset files merge with the global ones (deduplicated by id); global presets stay usable from the project scope. Policy rewrites never touch preset files — the main config never carries a preset list. Legacy inline `customPresets` arrays in a main config file are migrated into per-preset files on the next load/save.
+
+## MCP Server Sandboxing
+
+`mcp.sandboxedIds` lists LOCAL MCP servers (those started from a `command`, not a remote URL) to run inside an OS-level sandbox, powered by [`@bramvanoploo/sandbox-runtime`](https://www.npmjs.com/package/@bramvanoploo/sandbox-runtime) — Seatbelt on macOS, bubblewrap on Linux. The toggles live under **Settings → Leak Guard → MCP servers**; only local servers show a sandbox switch, and remote (URL) servers cannot be sandboxed.
+
+Secure defaults (no per-server rule editing):
+
+- **Filesystem isolation** — a sandboxed server cannot read common credential locations (`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.azure`, `~/.git-credentials`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.config/gh`) and can only write to a temporary folder.
+- **Network unrestricted** — sandboxed servers keep their outbound access so they continue to work. Per-server network allow/deny lists are not part of the defaults.
+
+Notes:
+
+- Sandboxing rewrites how the server process is spawned, so turning a sandbox on or off **restarts that server**; the change applies when the server (re)starts.
+- Sandboxing is opt-in (off by default) and only active when the platform supports it and — on Linux — `bubblewrap` and `socat` are installed. When it is unavailable, the settings GUI shows why and disables the toggles.
+- The sandbox runtime is loaded lazily and initialized only once a server is actually sandboxed, so users who never sandbox pay no runtime cost.
 
 ## Reloading Configuration
 

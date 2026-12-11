@@ -48,7 +48,7 @@ export default defineTuiPlugin({
               const lines = [
                 `Enabled: ${status.enabled ? "YES" : "NO"} (preset: ${cfg.preset ?? "custom"})`,
                 `WebSearch: ${cfg.websearch.mode} | WebFetch: ${cfg.webfetch.mode}`,
-                `References: ${cfg.references.mode} | Integrations: ${cfg.integrations.mode} | Push: ${cfg.push.mode}`,
+                `References: ${cfg.references.mode} | Off integrations: ${cfg.integrations.disabledIds.length} | Off MCP servers: ${cfg.mcp.disabledIds.length} | Push: ${cfg.push.mode}`,
                 `LLM Guard: secretScan=${cfg.llmGuard.secretScan}, localOnly=${cfg.llmGuard.localOnly}`,
                 `Config: ${status.configPath}`,
                 "",

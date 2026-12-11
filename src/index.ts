@@ -17,7 +17,6 @@ export {
 } from "./config.js";
 export type {
   ConfigPaths,
-  IntegrationsMode,
   LeakGuardConfig,
   LoadedLeakGuardConfig,
   PresetDefinition,

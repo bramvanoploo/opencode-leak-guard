@@ -116,9 +116,7 @@ test("hooks keep configured LAN inference servers accessible under Balanced and 
 
     const cfg = createDefaultConfig();
     cfg.integrations = {
-      mode: "block",
-      allowedIds: [],
-      disabledIds: [],
+      disabledIds: ["github", "lan-ollama"],
       connectDisabledIds: [],
       disabledConnectMethods: [],
     };
@@ -172,7 +170,7 @@ test("hooks keep configured LAN inference servers accessible under Balanced and 
       },
     );
 
-    // 1. Even with localOnly=false & integrations.mode="block" (Balanced preset), configured lan-ollama stays!
+    // 1. Configured lan-ollama stays even when disabled: the configured inference server exception wins.
     cfg.llmGuard.localOnly = false;
     const removedBalanced: string[] = [];
     integrationTransform!({
