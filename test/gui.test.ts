@@ -1457,6 +1457,18 @@ describe("gui bundle", () => {
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
 
+      // Local servers lead the list, each group alphabetical: exa, github (local),
+      // then remote-srv (remote).
+      const rowOrder = h.renderedUi
+        .filter(
+          (c) =>
+            c.ui === "Switch" &&
+            typeof c.props.label === "string" &&
+            (c.props.label as string).startsWith("Allow MCP server "),
+        )
+        .map((c) => (c.props.label as string).replace("Allow MCP server ", ""));
+      assert.deepEqual(rowOrder, ["exa", "github", "remote-srv"], "local MCP servers sort before remote");
+
       // Sandbox exa so its row becomes expandable.
       const sandboxSwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Sandbox MCP server exa",

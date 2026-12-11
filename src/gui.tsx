@@ -1745,7 +1745,8 @@ export default Plugin.define({
                 item.name.toLowerCase().includes(q) ||
                 item.id.toLowerCase().includes(q),
             )
-            .sort((a, b) => a.name.localeCompare(b.name));
+            // Local servers lead the list; within each group, alphabetical.
+            .sort((a, b) => (a.local === true ? 0 : 1) - (b.local === true ? 0 : 1) || a.name.localeCompare(b.name));
         };
 
         const localMcpIds = (): string[] =>
