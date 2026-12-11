@@ -64,9 +64,13 @@ async function withMockedGuiModule(
     loadGui: () => { default: { setup: (ctx: unknown) => void } },
     tokens: MockGuiTokens,
     rawClicks: RawClick[],
+    clickDelegates: RawClick[],
   ) => Promise<void>,
 ) {
   const rawClicks: RawClick[] = [];
+  // Solid compiles onClick on plain elements to a delegated `el.$$click` handler
+  // (not addEventListener), so rawClicks misses them. Capture those separately.
+  const clickDelegates: RawClick[] = [];
   const Module = require("node:module");
   const originalLoad = Module._load;
 
@@ -112,6 +116,15 @@ async function withMockedGuiModule(
           removeAttribute: () => {},
           addEventListener: () => {},
         };
+        let delegatedClick: ((e?: unknown) => void) | undefined;
+        Object.defineProperty(node, "$$click", {
+          get: () => delegatedClick,
+          set: (fn: (e?: unknown) => void) => {
+            delegatedClick = fn;
+            if (fn) clickDelegates.push({ el: node, handler: fn });
+          },
+          configurable: true,
+        });
         let firstChildNode: Record<string, unknown> | undefined;
         let nextSiblingNode: Record<string, unknown> | undefined;
         Object.defineProperty(node, "firstChild", {
@@ -175,7 +188,7 @@ async function withMockedGuiModule(
   };
 
   try {
-    await fn(loadGui, tokens, rawClicks);
+    await fn(loadGui, tokens, rawClicks, clickDelegates);
   } finally {
     Module._load = originalLoad;
   }
@@ -1116,8 +1129,31 @@ describe("gui bundle", () => {
       // Global tab: the combined list has Enabled + Search switches per tool. The
       // default balanced config treats websearch + codesearch as search, disables nothing.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      // Data Leak Rules and Agent tools are collapsible sections, collapsed by default; expand them to reach the controls.
+      // Collapsible sections are collapsed by default; the accordion keeps only
+      // one open at a time, so exercise each section's controls before opening the next.
       clickSectionTitle(rawClicks, "Data Leak Rules");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Global tab");
+
+      // Redirect limit: an out-of-range Enter saves nothing; a valid value saves.
+      const redirectInput = findText("Maximum redirect hops")!;
+      const savesBefore = h.rpcCalls.filter((m) => m === "updateConfig").length;
+      (redirectInput.props.onInput as (v: string) => void)("99");
+      (redirectInput.props.onSubmit as (v: string) => void)("99");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(
+        h.rpcCalls.filter((m) => m === "updateConfig").length,
+        savesBefore,
+        "out-of-range redirect value is rejected",
+      );
+      assert.equal(h.statusPayload.config.webfetch.maxRedirects, 5, "rejected redirect value is not saved");
+      (redirectInput.props.onInput as (v: string) => void)("10");
+      (redirectInput.props.onSubmit as (v: string) => void)("10");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(h.statusPayload.config.webfetch.maxRedirects, 10, "valid redirect value is saved");
+
+      // Accordion: opening Agent tools closes Data Leak Rules.
       clickSectionTitle(rawClicks, "Agent tools");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
@@ -1126,7 +1162,6 @@ describe("gui bundle", () => {
       assert.equal(searchToggle!.props.checked, true);
       assert.ok(findSwitch("bash enabled"), "enabled switch renders for every tool");
       assert.ok(findText("Filter tools"), "filter input renders on Global tab");
-      assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Global tab");
 
       // The list is alphabetical, not search-first: bash (not a search tool) is
       // listed before codesearch (search-enabled), which a search-first sort hoists up.
@@ -1167,23 +1202,6 @@ describe("gui bundle", () => {
         "disabled tool is saved to the config",
       );
 
-      // Redirect limit: an out-of-range Enter saves nothing; a valid value saves.
-      const redirectInput = findText("Maximum redirect hops")!;
-      const savesBefore = h.rpcCalls.filter((m) => m === "updateConfig").length;
-      (redirectInput.props.onInput as (v: string) => void)("99");
-      (redirectInput.props.onSubmit as (v: string) => void)("99");
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(
-        h.rpcCalls.filter((m) => m === "updateConfig").length,
-        savesBefore,
-        "out-of-range redirect value is rejected",
-      );
-      assert.equal(h.statusPayload.config.webfetch.maxRedirects, 5, "rejected redirect value is not saved");
-      (redirectInput.props.onInput as (v: string) => void)("10");
-      (redirectInput.props.onSubmit as (v: string) => void)("10");
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(h.statusPayload.config.webfetch.maxRedirects, 10, "valid redirect value is saved");
-
       // Filter narrows the list to matching tools, then clears again.
       (findText("Filter tools")!.props.onInput as (v: string) => void)("bash");
       h.renderedUi.length = 0;
@@ -1192,7 +1210,7 @@ describe("gui bundle", () => {
       assert.ok(!findSwitch("websearch enabled"), "non-matching tool filtered out");
       (findText("Filter tools")!.props.onInput as (v: string) => void)("");
 
-      // Project tab: the same combined toggles render.
+      // Project tab: the same combined toggles render (Agent tools is still open).
       const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
       pill.rows.find((r) => r.id === "project-settings")!.run?.();
       await new Promise((r) => setTimeout(r, 15));
@@ -1200,6 +1218,11 @@ describe("gui bundle", () => {
       h.addedSettingsPages[0]!.render();
       assert.ok(findSwitch("Use websearch for web or code search"), "search switch renders on Project tab");
       assert.ok(findSwitch("bash enabled"), "enabled switch renders on Project tab");
+      // Accordion: reopening Data Leak Rules closes Agent tools, so the redirect
+      // editor gets its own render on the Project tab.
+      clickSectionTitle(rawClicks, "Data Leak Rules");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render();
       assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Project tab");
     });
   });
@@ -1272,6 +1295,10 @@ describe("gui bundle", () => {
       (oauthMethodSwitch.props.onChange as (checked: boolean) => void)(false);
       await new Promise((r) => setTimeout(r, 10));
       assert.ok(h.statusPayload.config.integrations.disabledConnectMethods.includes("oauth"));
+
+      // Accordion: Connection methods closed Provider integrations; reopen it so the
+      // per-project integration toggle below renders.
+      clickSectionTitle(rawClicks, "Provider integrations");
 
       // Switch to project tab: github (still allowed globally) can be toggled OFF per project.
       const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
@@ -1476,6 +1503,106 @@ describe("gui bundle", () => {
       assert.ok(
         h.statusPayload.config.mcp.sandboxAllowedDomains.exa?.includes("example.com"),
         "submitted domain is saved to the server's allowlist",
+      );
+    });
+  });
+
+  it("keeps only one top-level section open at a time", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableMcpServers = [{ id: "exa", name: "exa" }];
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "Data Leak Rules");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.ok(
+        h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Maximum redirect hops"),
+        "Data Leak Rules content renders after expanding",
+      );
+
+      // Opening another section closes the first.
+      clickSectionTitle(rawClicks, "MCP servers");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.ok(
+        h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa"),
+        "MCP servers content renders after expanding",
+      );
+      assert.equal(
+        h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Maximum redirect hops"),
+        undefined,
+        "Data Leak Rules closed when MCP servers opened",
+      );
+
+      // Clicking the open section again still closes it.
+      clickSectionTitle(rawClicks, "MCP servers");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.equal(
+        h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa"),
+        undefined,
+        "MCP servers closed when clicked again",
+      );
+    });
+  });
+
+  it("clicking an MCP row's title or subtitle toggles its allowlist panel", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks, clickDelegates) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableMcpServers = [{ id: "exa", name: "exa", local: true }];
+      h.statusPayload.mcpSandbox = { available: true };
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "MCP servers");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      // Sandbox exa so its row becomes expandable.
+      const sandboxSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Sandbox MCP server exa",
+      );
+      assert.ok(sandboxSwitch);
+      (sandboxSwitch.props.onChange as (checked: boolean) => void)(true);
+      await new Promise((r) => setTimeout(r, 10));
+
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      // Click the row's title text -> panel opens. (The title span is the first
+      // delegated-click element containing the server name.)
+      const titleClick = clickDelegates.find((rc) => collectText(rc.el).includes("exa"));
+      assert.ok(titleClick, "row title is clickable");
+      titleClick.handler();
+      await new Promise((r) => setTimeout(r, 10));
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.ok(
+        h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Add network allowlist for exa"),
+        "title click opens the allowlist panel",
+      );
+
+      // Click the row's subtitle -> panel closes.
+      const subtitleClick = clickDelegates.find(
+        (rc) => collectText(rc.el).includes("Enabled and sandboxed in this scope."),
+      );
+      assert.ok(subtitleClick, "row subtitle is clickable");
+      subtitleClick.handler();
+      await new Promise((r) => setTimeout(r, 10));
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      assert.equal(
+        h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Add network allowlist for exa"),
+        undefined,
+        "subtitle click closes the allowlist panel",
       );
     });
   });

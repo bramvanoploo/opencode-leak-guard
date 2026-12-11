@@ -1026,6 +1026,24 @@ export default Plugin.define({
     const [aiPrivacyExpanded, setAiPrivacyExpanded] = createSignal(false);
     const [integrationsExpanded, setIntegrationsExpanded] = createSignal(false);
     const [mcpExpanded, setMcpExpanded] = createSignal(false);
+    // Accordion: only one top-level section open at a time. Opening a section
+    // closes the others; clicking the open one closes it. The nested
+    // "Advanced protection options" drawer is deliberately not part of this.
+    const sectionToggles: Array<[() => boolean, (value: boolean) => void]> = [
+      [rulesExpanded, setRulesExpanded],
+      [integrationsExpanded, setIntegrationsExpanded],
+      [mcpExpanded, setMcpExpanded],
+      [toolsExpanded, setToolsExpanded],
+      [connectMethodsOpen, setConnectMethodsOpen],
+      [aiPrivacyExpanded, setAiPrivacyExpanded],
+      [auditExpanded, setAuditExpanded],
+      [logsExpanded, setLogsExpanded],
+    ];
+    const toggleSection = (toggle: [() => boolean, (value: boolean) => void]): void => {
+      const open = !toggle[0]();
+      for (const [, set] of sectionToggles) set(false);
+      if (open) toggle[1](true);
+    };
     const [savePresetOpen, setSavePresetOpen] = createSignal(false);
     const [savePresetName, setSavePresetName] = createSignal("");
     // Redirect-hops field draft: null follows the saved config, a string means mid-edit.
@@ -2725,7 +2743,7 @@ export default Plugin.define({
                 icon="sliders"
                 title="Data Leak Rules"
                 description="Choose how OpenCode handles web searches, web links, external services, and notifications."
-                onTitleClick={() => setRulesExpanded((prev) => !prev)}
+                onTitleClick={() => toggleSection([rulesExpanded, setRulesExpanded])}
                 titleExpanded={rulesExpanded()}
               />
 
@@ -2882,7 +2900,7 @@ export default Plugin.define({
                 icon="extensions"
                 title="Provider integrations"
                 description="Turn third-party service integrations on or off."
-                onTitleClick={() => setIntegrationsExpanded((prev) => !prev)}
+                onTitleClick={() => toggleSection([integrationsExpanded, setIntegrationsExpanded])}
                 titleExpanded={integrationsExpanded()}
               />
               <Show when={integrationsExpanded()}>
@@ -3133,7 +3151,7 @@ export default Plugin.define({
                     ? { tone: "caution", label: "Modified from preset" }
                     : undefined
                 }
-                onTitleClick={() => setMcpExpanded((prev) => !prev)}
+                onTitleClick={() => toggleSection([mcpExpanded, setMcpExpanded])}
                 titleExpanded={mcpExpanded()}
               />
               <Show when={mcpExpanded()}>
@@ -3303,23 +3321,49 @@ export default Plugin.define({
                                             {expanded() ? "▾" : "▸"}
                                           </ctx.ui.Button>
                                         </Show>
-                                        <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
-                                          {item.name}
-                                        </span>
-                                        <Show when={item.id !== item.name}>
-                                          <span
-                                            style={{
-                                              "font-family": monoFont(),
-                                              "font-size": "10.5px",
-                                              color: "var(--text-weak)",
-                                            }}
-                                          >
-                                            {item.id}
+                                        {/* Title text toggles the row too. The handler sits on this
+                                            span and the subtitle below — never on an ancestor of the
+                                            chevron button — so a chevron click can't also bubble
+                                            into it and double-toggle the row. */}
+                                        <span
+                                          style={{
+                                            display: "inline-flex",
+                                            "align-items": "center",
+                                            gap: "6px",
+                                            "flex-wrap": "wrap",
+                                            ...(expandable() ? { cursor: "pointer" } : {}),
+                                          }}
+                                          onClick={() => {
+                                            if (expandable()) toggleMcpRowExpanded(item.id);
+                                          }}
+                                        >
+                                          <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
+                                            {item.name}
                                           </span>
-                                        </Show>
+                                          <Show when={item.id !== item.name}>
+                                            <span
+                                              style={{
+                                                "font-family": monoFont(),
+                                                "font-size": "10.5px",
+                                                color: "var(--text-weak)",
+                                              }}
+                                            >
+                                              {item.id}
+                                            </span>
+                                          </Show>
+                                        </span>
                                       </div>
                                       <div
-                                        style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}
+                                        style={{
+                                          "font-size": "11px",
+                                          opacity: 0.72,
+                                          "line-height": "1.4",
+                                          "margin-top": "2px",
+                                          ...(expandable() ? { cursor: "pointer" } : {}),
+                                        }}
+                                        onClick={() => {
+                                          if (expandable()) toggleMcpRowExpanded(item.id);
+                                        }}
                                       >
                                         {enabledHere()
                                           ? isLocal && isMcpSandboxed(item.id)
@@ -3418,7 +3462,7 @@ export default Plugin.define({
                     ? { tone: "caution", label: "Modified from preset" }
                     : undefined
                 }
-                onTitleClick={() => setToolsExpanded((prev) => !prev)}
+                onTitleClick={() => toggleSection([toolsExpanded, setToolsExpanded])}
                 titleExpanded={toolsExpanded()}
               />
               <Show when={toolsExpanded()}>
@@ -3480,7 +3524,7 @@ export default Plugin.define({
                     ? { tone: "caution", label: "Modified from preset" }
                     : undefined
                 }
-                onTitleClick={() => setConnectMethodsOpen((prev) => !prev)}
+                onTitleClick={() => toggleSection([connectMethodsOpen, setConnectMethodsOpen])}
                 titleExpanded={connectMethodsOpen()}
               />
               <Show when={connectMethodsOpen()}>
@@ -3557,7 +3601,7 @@ export default Plugin.define({
                 title="AI Privacy & Secret Scanning"
                 badge={{ ...secretScanStatus(), dot: true }}
                 description="Protects API keys, passwords, and private tokens before anything is sent to an AI model."
-                onTitleClick={() => setAiPrivacyExpanded((prev) => !prev)}
+                onTitleClick={() => toggleSection([aiPrivacyExpanded, setAiPrivacyExpanded])}
                 titleExpanded={aiPrivacyExpanded()}
               />
 
@@ -3832,7 +3876,7 @@ export default Plugin.define({
                 title="OpenCode Security Check"
                 badge={{ ...auditStatus(), dot: true }}
                 description="Checks opencode.json for risky settings and shows findings to review."
-                onTitleClick={() => setAuditExpanded((v) => !v)}
+                onTitleClick={() => toggleSection([auditExpanded, setAuditExpanded])}
                 titleExpanded={auditExpanded()}
               />
 
@@ -3959,7 +4003,7 @@ export default Plugin.define({
                 icon="console"
                 title="Activity Log"
                 badge={{ tone: "neutral", label: `${logs()?.entries.length ?? 0} events` }}
-                onTitleClick={() => setLogsExpanded((v) => !v)}
+                onTitleClick={() => toggleSection([logsExpanded, setLogsExpanded])}
                 titleExpanded={logsExpanded()}
               />
 
