@@ -398,8 +398,9 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
   // per-server sandboxing of LOCAL servers (mcp.sandboxedIds). Sandboxing
   // rewrites the server's spawn command, so it only takes effect when the
   // server (re)starts; the wrap is computed asynchronously and re-applied once
-  // ready. Network/filesystem rules come from the secure defaults in
-  // mcp-sandbox.ts.
+  // ready. Each sandboxed server blocks all network by default and may reach only
+  // its own allowlisted domains/IPs (mcp.sandboxAllowedDomains); allowlist edits
+  // apply live via updateConfig (no re-spawn). Rules come from mcp-sandbox.ts.
   if (typeof ctx.mcp?.transform === "function") {
     registrations.push(
       await ctx.mcp.transform((editor) => {
@@ -412,6 +413,9 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
         if (!cfg.enabled) return;
         const disabled = new Set(cfg.mcp.disabledIds.map((id) => id.toLowerCase()));
         const sandboxed = new Set(cfg.mcp.sandboxedIds.map((id) => id.toLowerCase()));
+        const domainMap = new Map(
+          Object.entries(cfg.mcp.sandboxAllowedDomains).map(([id, domains]) => [id.toLowerCase(), domains]),
+        );
 
         // No early return when both lists are empty: a server that was wrapped
         // earlier must still be restored once it leaves mcp.sandboxedIds. The
@@ -421,6 +425,7 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
           const lower = name.toLowerCase();
           if (disabled.has(lower)) {
             editor.remove(name);
+            mcpSandbox.releaseServer(name);
             appendAuditLog(rt.getAuditLogPath(), {
               category: "mcp",
               outcome: "blocked",
@@ -436,6 +441,10 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
           const original = mcpSandbox.getOriginal(name);
 
           if (sandboxed.has(lower)) {
+            const domains = domainMap.get(lower) ?? [];
+            // Keep this server's allowlist in sync (no-op when unchanged;
+            // updateConfig applies live, so whitelist edits need no re-spawn).
+            mcpSandbox.syncDomains(name, domains);
             const wrapped = mcpSandbox.getWrapped(name);
             if (wrapped) {
               if (!sameCommand(command, wrapped.argv)) {
@@ -446,15 +455,19 @@ export async function registerLeakGuardHooks(ctx: PluginContext, rt: LeakGuardRu
             } else {
               // Wrap not cached yet: compute it asynchronously, then re-apply
               // the transform so the wrapped command takes effect.
-              void mcpSandbox.prepareServer(name, command, mcpLocalCwd(config)).then((result) => {
+              void mcpSandbox.prepareServer(name, command, mcpLocalCwd(config), domains).then((result) => {
                 if (result) void rt.reloadAll();
               });
             }
-          } else if (original && !sameCommand(command, original)) {
-            // Unsandboxed: restore the pristine command if we wrapped it earlier.
-            editor.update(name, (updated) => {
-              (updated as { command: string[] }).command = original;
-            });
+          } else {
+            // Unsandboxed: release this server's session (proxy + bridges) and
+            // restore the pristine command if we wrapped it earlier.
+            mcpSandbox.releaseServer(name);
+            if (original && !sameCommand(command, original)) {
+              editor.update(name, (updated) => {
+                (updated as { command: string[] }).command = original;
+              });
+            }
           }
         }
       }),

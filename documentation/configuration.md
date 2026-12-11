@@ -54,7 +54,8 @@ When the current config differs from the selected preset, **Save current as pres
   },
   "mcp": {
     "disabledIds": [], // turn specific MCP servers off (per-server on/off toggles)
-    "sandboxedIds": [] // run specific LOCAL MCP servers in an OS-level sandbox (per-server sandbox toggles)
+    "sandboxedIds": [], // run specific LOCAL MCP servers in an OS-level sandbox (per-server sandbox toggles)
+    "sandboxAllowedDomains": {} // per-server network allowlists, e.g. { "exa": ["exa.ai", "*.example.com"] }; empty = block all network
   },
   "skills": {
     "mode": "allow", // "allow" | "allowlist" | "block"
@@ -86,22 +87,22 @@ A repository's `.opencode/leak-guard.json` **fully overrides** the global config
 - Containment modes — `websearch.mode`, `webfetch.mode`, `references.mode`, `skills.mode`, `push.mode`, and `llmGuard.secretScan`.
 - Hardening flags — `webfetch.blockPrivateIps` and `llmGuard.localOnly` can be set per project.
 - Allow-lists — `webfetch.allowedDomains`, `references.allowedUrls`, `skills.allowedIds`, `llmGuard.allowedBaseUrls`, and `llmGuard.allowedProviders` can be set per project.
-- Arrays — `websearch.blockedTools`, `webfetch.deniedDomains`, `integrations.disabledIds`, `integrations.connectDisabledIds`, `integrations.disabledConnectMethods`, `mcp.disabledIds`, `mcp.sandboxedIds`, `agents.disabledTools`, and `llmGuard.customPatterns` are replaced by the project's values, not merged with the global ones. To keep a global entry, list it in the project config as well.
+- Arrays and maps — `websearch.blockedTools`, `webfetch.deniedDomains`, `integrations.disabledIds`, `integrations.connectDisabledIds`, `integrations.disabledConnectMethods`, `mcp.disabledIds`, `mcp.sandboxedIds`, `mcp.sandboxAllowedDomains`, `agents.disabledTools`, and `llmGuard.customPatterns` are replaced by the project's values, not merged with the global ones. To keep a global entry, list it in the project config as well.
 
 `showBubble`, `showHeaderButton`, and `loadProjectConfig` remain global-only. Custom presets can be project-scoped: **Save current as preset** on a project tab writes the preset into its own `<sanitized-name>.leak-guard.json` file in this project's `.opencode/` folder and points `preset` at it, so it can be committed and reused by everyone working on the repository. Project preset files merge with the global ones (deduplicated by id); global presets stay usable from the project scope. Policy rewrites never touch preset files — the main config never carries a preset list. Legacy inline `customPresets` arrays in a main config file are migrated into per-preset files on the next load/save.
 
 ## MCP Server Sandboxing
 
-`mcp.sandboxedIds` lists LOCAL MCP servers (those started from a `command`, not a remote URL) to run inside an OS-level sandbox, powered by [`@bramvanoploo/sandbox-runtime`](https://www.npmjs.com/package/@bramvanoploo/sandbox-runtime) — Seatbelt on macOS, bubblewrap on Linux. The toggles live under **Settings → Leak Guard → MCP servers**; only local servers show a sandbox switch, and remote (URL) servers cannot be sandboxed.
+`mcp.sandboxedIds` lists LOCAL MCP servers (those started from a `command`, not a remote URL) to run inside an OS-level sandbox, powered by [`@bramvanoploo/sandbox-runtime`](https://www.npmjs.com/package/@bramvanoploo/sandbox-runtime) — Seatbelt on macOS, bubblewrap on Linux. The toggles live under **Settings → Leak Guard → MCP servers**; each row shows whether the server is **Local** or **Remote**, only local servers show a sandbox switch, and remote (URL) servers cannot be sandboxed. Expanding a sandboxed local server's row reveals its network allowlist editor.
 
-Secure defaults (no per-server rule editing):
+Sandbox behaviour:
 
 - **Filesystem isolation** — a sandboxed server cannot read common credential locations (`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.azure`, `~/.git-credentials`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.config/gh`) and can only write to a temporary folder.
-- **Network unrestricted** — sandboxed servers keep their outbound access so they continue to work. Per-server network allow/deny lists are not part of the defaults.
+- **Network blocked by default** — a sandboxed server cannot reach anything until you whitelist the domains or IPs it may reach. Each server has its own allowlist in `mcp.sandboxAllowedDomains` (keyed by server id), and each sandboxed server runs in its own sandbox session, so allowlists are isolated per server. Entries are hostnames or IP addresses (with optional `*.` wildcards, e.g. `*.example.com`); **ports are not supported**.
 
 Notes:
 
-- Sandboxing rewrites how the server process is spawned, so turning a sandbox on or off **restarts that server**; the change applies when the server (re)starts.
+- Sandboxing rewrites how the server process is spawned, so turning a sandbox on or off **restarts that server**; the change applies when the server (re)starts. Editing a server's network allowlist does **not** restart it — the change applies live.
 - Sandboxing is opt-in (off by default) and only active when the platform supports it and — on Linux — `bubblewrap` and `socat` are installed. When it is unavailable, the settings GUI shows why and disables the toggles.
 - The sandbox runtime is loaded lazily and initialized only once a server is actually sandboxed, so users who never sandbox pay no runtime cost.
 

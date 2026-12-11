@@ -1410,6 +1410,76 @@ describe("gui bundle", () => {
     });
   });
 
+  it("sandboxed LOCAL servers expand to a per-server network allowlist editor", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness();
+      h.statusPayload.availableMcpServers = [
+        { id: "exa", name: "exa", local: true },
+        { id: "github", name: "github", local: true },
+        { id: "remote-srv", name: "remote-srv", local: false },
+      ];
+      h.statusPayload.mcpSandbox = { available: true };
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Render once so the collapsible title registers, then expand the section.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      clickSectionTitle(rawClicks, "MCP servers");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      // Sandbox exa so its row becomes expandable.
+      const sandboxSwitch = h.renderedUi.find(
+        (c) => c.ui === "Switch" && c.props.label === "Sandbox MCP server exa",
+      );
+      assert.ok(sandboxSwitch);
+      (sandboxSwitch.props.onChange as (checked: boolean) => void)(true);
+      await new Promise((r) => setTimeout(r, 10));
+
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      // Only the sandboxed LOCAL server (exa) gets an expand chevron. github is
+      // local but unsandboxed; remote-srv is remote — neither is expandable.
+      const expandExa = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props["aria-label"] === "Expand network allowlist for exa",
+      );
+      assert.ok(expandExa, "expand chevron renders for a sandboxed local server");
+      assert.equal(
+        h.renderedUi.find((c) => c.ui === "Button" && c.props["aria-label"] === "Expand network allowlist for github"),
+        undefined,
+        "no chevron for an unsandboxed local server",
+      );
+      assert.equal(
+        h.renderedUi.find((c) => c.ui === "Button" && c.props["aria-label"] === "Expand network allowlist for remote-srv"),
+        undefined,
+        "no chevron for a remote server",
+      );
+
+      // Expand exa -> its allowlist editor (RuleListEditor) renders.
+      (expandExa.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      const addInput = h.renderedUi.find(
+        (c) => c.ui === "TextInput" && c.props.label === "Add network allowlist for exa",
+      );
+      assert.ok(addInput, "allowlist editor renders after expanding");
+
+      // Type a domain and submit -> it lands in mcp.sandboxAllowedDomains.exa.
+      (addInput.props.onInput as (value: string) => void)("example.com");
+      (addInput.props.onSubmit as () => void)();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(
+        h.statusPayload.config.mcp.sandboxAllowedDomains.exa?.includes("example.com"),
+        "submitted domain is saved to the server's allowlist",
+      );
+    });
+  });
+
   it("turns all integrations on or off, never disabling configured inference servers", async () => {
     await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();

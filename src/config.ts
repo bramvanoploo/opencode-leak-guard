@@ -61,6 +61,10 @@ export interface LeakGuardConfig {
   mcp: {
     disabledIds: string[];
     sandboxedIds: string[];
+    // Per-server network allowlists for sandboxed LOCAL MCP servers: server id
+    // -> allowed domain/IP patterns. An empty list (or no entry) blocks all
+    // network for that server. See documentation/configuration.md.
+    sandboxAllowedDomains: Record<string, string[]>;
   };
   skills: {
     mode: SkillsMode;
@@ -153,6 +157,7 @@ export const PRESETS: readonly PresetDefinition[] = [
       mcp: {
         disabledIds: [],
         sandboxedIds: [],
+        sandboxAllowedDomains: {},
       },
       skills: {
         mode: "allow",
@@ -204,6 +209,7 @@ export const PRESETS: readonly PresetDefinition[] = [
       mcp: {
         disabledIds: [],
         sandboxedIds: [],
+        sandboxAllowedDomains: {},
       },
       skills: {
         mode: "block",
@@ -255,6 +261,7 @@ export const PRESETS: readonly PresetDefinition[] = [
       mcp: {
         disabledIds: [],
         sandboxedIds: [],
+        sandboxAllowedDomains: {},
       },
       skills: {
         mode: "allow",
@@ -537,6 +544,7 @@ export function cloneConfig(config: LeakGuardConfig): LeakGuardConfig {
     mcp: {
       disabledIds: [...config.mcp.disabledIds],
       sandboxedIds: [...config.mcp.sandboxedIds],
+      sandboxAllowedDomains: cloneDomainMap(config.mcp.sandboxAllowedDomains),
     },
     skills: {
       mode: config.skills.mode,
@@ -579,6 +587,11 @@ export function applyPresetToConfig(
 function countOptionDeviations(value: unknown, baseline: unknown): number {
   if (isRecord(baseline)) {
     const nested = isRecord(value) ? value : {};
+    // An empty baseline record (e.g. mcp.sandboxAllowedDomains: {}) has no keys
+    // to recurse into; count it once if the value is a non-empty record.
+    if (Object.keys(baseline).length === 0) {
+      return Object.keys(nested).length > 0 ? 1 : 0;
+    }
     let count = 0;
     for (const [key, baseValue] of Object.entries(baseline)) {
       count += countOptionDeviations(nested[key], baseValue);
@@ -728,6 +741,26 @@ function asStringArray(value: unknown, fallback: readonly string[]): string[] {
     .filter(Boolean);
 }
 
+function cloneDomainMap(map: Record<string, string[]> | undefined): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(map ?? {})) out[key] = [...value];
+  return out;
+}
+
+// Per-server network allowlist. Replaces wholesale when a record is supplied
+// (matching array semantics), otherwise keeps the fallback. Keys are trimmed
+// server ids; values are cleaned domain/IP lists.
+function normalizeDomainMap(value: unknown, fallback: Record<string, string[]>): Record<string, string[]> {
+  if (!isRecord(value)) return cloneDomainMap(fallback);
+  const out: Record<string, string[]> = {};
+  for (const [key, val] of Object.entries(value)) {
+    const id = key.trim();
+    if (!id) continue;
+    out[id] = asStringArray(val, []);
+  }
+  return out;
+}
+
 function asEnum<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
   return typeof value === "string" && (allowed as readonly string[]).includes(value)
     ? (value as T)
@@ -817,6 +850,10 @@ export function normalizeConfig(raw: unknown, base: LeakGuardConfig = createDefa
   if (isRecord(raw.mcp)) {
     next.mcp.disabledIds = asStringArray(raw.mcp.disabledIds, next.mcp.disabledIds);
     next.mcp.sandboxedIds = asStringArray(raw.mcp.sandboxedIds, next.mcp.sandboxedIds);
+    next.mcp.sandboxAllowedDomains = normalizeDomainMap(
+      raw.mcp.sandboxAllowedDomains,
+      next.mcp.sandboxAllowedDomains,
+    );
   }
 
   if (isRecord(raw.skills)) {

@@ -73,6 +73,43 @@ test("mcp.sandboxedIds round-trips through normalize, clone, project override, a
   assert.equal(countPresetDeviations(deviated), 1);
 });
 
+test("mcp.sandboxAllowedDomains round-trips through normalize, clone, project override, and deviation count", () => {
+  // Default: no per-server allowlists (sandboxed servers block all network).
+  assert.deepEqual(createDefaultConfig().mcp.sandboxAllowedDomains, {});
+
+  // normalizeConfig keeps a provided map, trims keys, drops empty ids, and
+  // cleans each domain list; a missing one defaults to {}.
+  assert.deepEqual(
+    normalizeConfig({ mcp: { sandboxAllowedDomains: { " exa ": ["Example.com", "", "  "] } } }).mcp
+      .sandboxAllowedDomains,
+    { exa: ["Example.com"] },
+  );
+  assert.deepEqual(normalizeConfig({}).mcp.sandboxAllowedDomains, {});
+
+  // cloneConfig deep-copies each per-server list.
+  const cloned = cloneConfig(createDefaultConfig());
+  cloned.mcp.sandboxAllowedDomains = { exa: ["example.com", "*.example.com"] };
+  assert.deepEqual(cloneConfig(cloned).mcp.sandboxAllowedDomains, { exa: ["example.com", "*.example.com"] });
+
+  // A project override replaces the global allowlist map wholesale.
+  const globalCfg = createDefaultConfig();
+  globalCfg.mcp.sandboxAllowedDomains = { exa: ["example.com"] };
+  const merged = mergeProjectConfigSafely(globalCfg, {
+    mcp: { sandboxAllowedDomains: { context7: ["context7.com"] } },
+  });
+  assert.deepEqual(merged.mcp.sandboxAllowedDomains, { context7: ["context7.com"] });
+
+  // Adding any per-server allowlist counts as one preset deviation (empty baseline).
+  const deviated = cloneConfig(createDefaultConfig());
+  deviated.mcp.sandboxAllowedDomains = { exa: ["example.com"] };
+  assert.equal(countPresetDeviations(deviated), 1);
+
+  // An empty allowlist map is NOT a deviation.
+  const empty = cloneConfig(createDefaultConfig());
+  empty.mcp.sandboxAllowedDomains = {};
+  assert.equal(countPresetDeviations(empty), 0);
+});
+
 test("parseJsonc strips line comments, block comments, and trailing commas", () => {
   const raw = `{
     // line comment

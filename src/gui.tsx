@@ -630,6 +630,12 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
   return sortedA.every((val, i) => val === sortedB[i]);
 }
 
+function sameDomainMap(a: Record<string, string[]>, b: Record<string, string[]>): boolean {
+  const keysA = Object.keys(a);
+  if (keysA.length !== Object.keys(b).length) return false;
+  return keysA.every((key) => sameStringList(a[key] ?? [], b[key] ?? []));
+}
+
 type PresetPolicyFields = Pick<
   LeakGuardConfig,
   "websearch" | "webfetch" | "references" | "integrations" | "mcp" | "skills" | "agents" | "push" | "llmGuard"
@@ -652,6 +658,7 @@ function presetPolicyDiffer(a: PresetPolicyFields, b: PresetPolicyFields): boole
     !sameStringList(a.integrations.disabledConnectMethods, b.integrations.disabledConnectMethods) ||
     !sameStringList(a.mcp.disabledIds, b.mcp.disabledIds) ||
     !sameStringList(a.mcp.sandboxedIds, b.mcp.sandboxedIds) ||
+    !sameDomainMap(a.mcp.sandboxAllowedDomains, b.mcp.sandboxAllowedDomains) ||
     a.skills.mode !== b.skills.mode ||
     !sameStringList(a.skills.allowedIds, b.skills.allowedIds) ||
     !sameStringList(a.agents.disabledTools, b.agents.disabledTools) ||
@@ -1030,6 +1037,8 @@ export default Plugin.define({
     const [integrationFilter, setIntegrationFilter] = createSignal("");
     const [integrationAccessFilter, setIntegrationAccessFilter] = createSignal<"all" | "allowed" | "blocked">("all");
     const [mcpFilter, setMcpFilter] = createSignal("");
+    // Which sandboxed MCP server rows have their network-allowlist panel open.
+    const [expandedMcpRows, setExpandedMcpRows] = createSignal<Set<string>>(new Set());
     const [activeTab, setActiveTab] = createSignal<string>("info");
     const [tabStatusState, setTabStatusState] = createSignal<
       { dir: string; state: "loading" | "ok" | "error"; payload?: LeakGuardStatusPayload } | undefined
@@ -1732,6 +1741,30 @@ export default Plugin.define({
 
         const isMcpSandboxed = (id: string): boolean =>
           cfg().mcp.sandboxedIds.some((entry) => entry.toLowerCase() === id.toLowerCase());
+
+        // This server's network allowlist (domains/IPs it may reach when sandboxed).
+        const mcpAllowedDomains = (id: string): string[] => {
+          const lower = id.toLowerCase();
+          for (const [key, domains] of Object.entries(cfg().mcp.sandboxAllowedDomains)) {
+            if (key.toLowerCase() === lower) return domains;
+          }
+          return [];
+        };
+
+        // A row expands to show its allowlist only when it is a sandboxed LOCAL server.
+        const isMcpRowExpandable = (id: string, local: boolean): boolean =>
+          local && isMcpSandboxed(id);
+
+        const isMcpRowExpanded = (id: string): boolean => expandedMcpRows().has(id);
+
+        const toggleMcpRowExpanded = (id: string): void => {
+          setExpandedMcpRows((prev) => {
+            const next = new Set(prev);
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            return next;
+          });
+        };
 
         const filteredFindings = () => {
           const sev = auditSeverityFilter();
@@ -3095,7 +3128,8 @@ export default Plugin.define({
                 description="Turn MCP servers on or off."
                 badge={
                   !sameStringList(cfg().mcp.disabledIds, selectedPresetConfig().mcp.disabledIds) ||
-                  !sameStringList(cfg().mcp.sandboxedIds, selectedPresetConfig().mcp.sandboxedIds)
+                  !sameStringList(cfg().mcp.sandboxedIds, selectedPresetConfig().mcp.sandboxedIds) ||
+                  !sameDomainMap(cfg().mcp.sandboxAllowedDomains, selectedPresetConfig().mcp.sandboxAllowedDomains)
                     ? { tone: "caution", label: "Modified from preset" }
                     : undefined
                 }
@@ -3159,9 +3193,10 @@ export default Plugin.define({
                           </div>
                           <div style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.45", "margin-top": "2px" }}>
                             Run local MCP servers inside an OS-level sandbox. Sandboxed servers can't read your
-                            credentials (~/.ssh, ~/.aws, …) and can only write to a temporary folder; network access
-                            stays unrestricted so they keep working. Remote (URL) servers can't be sandboxed, and
-                            turning a sandbox on or off restarts that server.
+                            credentials (~/.ssh, ~/.aws, …), can only write to a temporary folder, and have their
+                            network blocked by default — expand a sandboxed server's row to whitelist the domains or
+                            IPs it may reach. Remote (URL) servers can't be sandboxed, and turning a sandbox on or
+                            off restarts that server.
                           </div>
                         </div>
                         <Show
@@ -3235,83 +3270,121 @@ export default Plugin.define({
                                 !cfg().mcp.disabledIds.some(
                                   (d) => d.toLowerCase() === item.id.toLowerCase(),
                                 );
+                              const isLocal = item.local === true;
+                              const expandable = isMcpRowExpandable(item.id, isLocal);
+                              const expanded = isMcpRowExpanded(item.id);
                               return (
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    "align-items": "center",
-                                    gap: "10px",
-                                    padding: "7px 10px",
-                                    "border-bottom": "1px solid var(--border-weak-base)",
-                                  }}
-                                >
-                                  <div style={{ flex: "1", "min-width": 0 }}>
-                                    <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
-                                      <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
-                                        {item.name}
-                                      </span>
-                                      <Show when={item.id !== item.name}>
-                                        <span
-                                          style={{
-                                            "font-family": monoFont(),
-                                            "font-size": "10.5px",
-                                            color: "var(--text-weak)",
-                                          }}
-                                        >
-                                          {item.id}
+                                <div style={{ "border-bottom": "1px solid var(--border-weak-base)" }}>
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      "align-items": "center",
+                                      gap: "10px",
+                                      padding: "7px 10px",
+                                    }}
+                                  >
+                                    <div style={{ flex: "1", "min-width": 0 }}>
+                                      <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
+                                        <Show when={expandable}>
+                                          <ctx.ui.Button
+                                            variant="ghost"
+                                            size="small"
+                                            aria-label={
+                                              expanded
+                                                ? `Collapse network allowlist for ${item.name}`
+                                                : `Expand network allowlist for ${item.name}`
+                                            }
+                                            onClick={() => toggleMcpRowExpanded(item.id)}
+                                          >
+                                            {expanded ? "▾" : "▸"}
+                                          </ctx.ui.Button>
+                                        </Show>
+                                        <span style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
+                                          {item.name}
                                         </span>
-                                      </Show>
+                                        <Show when={item.id !== item.name}>
+                                          <span
+                                            style={{
+                                              "font-family": monoFont(),
+                                              "font-size": "10.5px",
+                                              color: "var(--text-weak)",
+                                            }}
+                                          >
+                                            {item.id}
+                                          </span>
+                                        </Show>
+                                        <StatusBadge tone={isLocal ? "neutral" : "caution"} label={isLocal ? "Local" : "Remote"} />
+                                      </div>
+                                      <div
+                                        style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}
+                                      >
+                                        {enabledHere()
+                                          ? isLocal && isMcpSandboxed(item.id)
+                                            ? "Enabled and sandboxed in this scope."
+                                            : "Enabled in this scope."
+                                          : "Disabled in this scope (its tools are unavailable)."}
+                                      </div>
                                     </div>
-                                    <div
-                                      style={{ "font-size": "11px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}
-                                    >
-                                      {enabledHere()
-                                        ? item.local === true && isMcpSandboxed(item.id)
-                                          ? "Enabled and sandboxed in this scope."
-                                          : "Enabled in this scope."
-                                        : "Disabled in this scope (its tools are unavailable)."}
-                                    </div>
-                                  </div>
-                                  <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
-                                    <ctx.ui.Switch
-                                      label={`Allow MCP server ${item.name}`}
-                                      hideLabel
-                                      checked={enabledHere()}
-                                      disabled={busy()}
-                                      onChange={(checked) => {
-                                        void updateField((d) => {
-                                          const lower = item.id.toLowerCase();
-                                          d.mcp.disabledIds = d.mcp.disabledIds.filter(
-                                            (entry) => entry.toLowerCase() !== lower,
-                                          );
-                                          if (!checked) {
-                                            d.mcp.disabledIds.push(item.id);
-                                          }
-                                        }, `${checked ? "Allow" : "Block"} MCP server ${item.name}`);
-                                      }}
-                                    />
-                                  </div>
-                                  <Show when={localMcpIds().length > 0}>
                                     <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
-                                      <Show when={item.local === true}>
-                                        <ctx.ui.Switch
-                                          label={`Sandbox MCP server ${item.name}`}
-                                          hideLabel
-                                          checked={isMcpSandboxed(item.id)}
-                                          disabled={busy() || !mcpSandboxAvailable()}
-                                          onChange={(checked) => {
-                                            void updateField((d) => {
-                                              const lower = item.id.toLowerCase();
-                                              d.mcp.sandboxedIds = d.mcp.sandboxedIds.filter(
-                                                (entry) => entry.toLowerCase() !== lower,
-                                              );
-                                              if (checked) {
-                                                d.mcp.sandboxedIds.push(item.id);
-                                              }
-                                            }, `${checked ? "Sandbox" : "Unsandbox"} MCP server ${item.name}`);
-                                          }}
-                                        />
-                                      </Show>
+                                      <ctx.ui.Switch
+                                        label={`Allow MCP server ${item.name}`}
+                                        hideLabel
+                                        checked={enabledHere()}
+                                        disabled={busy()}
+                                        onChange={(checked) => {
+                                          void updateField((d) => {
+                                            const lower = item.id.toLowerCase();
+                                            d.mcp.disabledIds = d.mcp.disabledIds.filter(
+                                              (entry) => entry.toLowerCase() !== lower,
+                                            );
+                                            if (!checked) {
+                                              d.mcp.disabledIds.push(item.id);
+                                            }
+                                          }, `${checked ? "Allow" : "Block"} MCP server ${item.name}`);
+                                        }}
+                                      />
+                                    </div>
+                                    <Show when={localMcpIds().length > 0}>
+                                      <div style={{ width: "72px", "flex-shrink": "0", display: "flex", "justify-content": "center" }}>
+                                        <Show when={isLocal}>
+                                          <ctx.ui.Switch
+                                            label={`Sandbox MCP server ${item.name}`}
+                                            hideLabel
+                                            checked={isMcpSandboxed(item.id)}
+                                            disabled={busy() || !mcpSandboxAvailable()}
+                                            onChange={(checked) => {
+                                              void updateField((d) => {
+                                                const lower = item.id.toLowerCase();
+                                                d.mcp.sandboxedIds = d.mcp.sandboxedIds.filter(
+                                                  (entry) => entry.toLowerCase() !== lower,
+                                                );
+                                                if (checked) {
+                                                  d.mcp.sandboxedIds.push(item.id);
+                                                }
+                                              }, `${checked ? "Sandbox" : "Unsandbox"} MCP server ${item.name}`);
+                                            }}
+                                          />
+                                        </Show>
+                                      </div>
+                                    </Show>
+                                  </div>
+                                  <Show when={expandable && expanded}>
+                                    <div style={{ padding: "2px 10px 10px 34px" }}>
+                                      <RuleListEditor
+                                        ui={ctx.ui}
+                                        monoFont={monoFont()}
+                                        title={`network allowlist for ${item.name}`}
+                                        description="Domains or IP addresses this server may reach. Anything not listed is blocked."
+                                        placeholder="example.com, *.example.com, or 1.2.3.4"
+                                        emptyText="No allowed domains — this server has no network access."
+                                        busy={busy}
+                                        items={() => mcpAllowedDomains(item.id)}
+                                        onSave={(next) =>
+                                          updateField((d) => {
+                                            d.mcp.sandboxAllowedDomains[item.id] = next;
+                                          }, `Update network allowlist for ${item.name}`)
+                                        }
+                                      />
                                     </div>
                                   </Show>
                                 </div>

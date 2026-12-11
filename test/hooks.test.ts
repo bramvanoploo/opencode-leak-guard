@@ -1401,3 +1401,84 @@ test("mcp.transform sandbox-wraps local servers listed in mcp.sandboxedIds and l
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("mcp.transform passes each sandboxed server's own allowlist and defaults to empty (block-all)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-hooks-mcp-domains-"));
+  const auditLogPath = join(root, "audit.jsonl");
+  mcpSandbox.__resetForTest();
+
+  try {
+    const cfg = createDefaultConfig();
+    cfg.mcp.sandboxedIds = ["exa", "github", "orphan"];
+    // "EXA" is keyed upper-case to prove the lookup is case-insensitive.
+    cfg.mcp.sandboxAllowedDomains = { EXA: ["example.com", "*.example.com"], github: [] };
+
+    let transformFn: ((editor: unknown) => void) | undefined;
+    const mockCtx = {
+      websearch: { transform: async () => {} },
+      tool: { transform: async () => {}, hook: async () => {} },
+      reference: { transform: async () => {} },
+      integration: { transform: async () => {} },
+      mcp: {
+        transform: async (fn: NonNullable<typeof transformFn>) => {
+          transformFn = fn;
+        },
+      },
+      skill: { transform: async () => {} },
+      provider: { transform: async () => {} },
+      experimental: { push: { hook: async () => {} } },
+      session: { hook: async () => {} },
+      command: { transform: async () => {} },
+      aisdk: { hook: async () => {} },
+      permission: { assert: async () => {} },
+    } as unknown as Parameters<typeof registerLeakGuardHooks>[0];
+
+    await registerLeakGuardHooks(mockCtx, {
+      getConfig: () => cfg,
+      setConfig: async () => {},
+      getAuditLogPath: () => auditLogPath,
+      getOpenCodeGlobalPath: () => join(root, "opencode.json"),
+      getOpenCodeProjectPath: () => join(root, "proj.json"),
+      getGlobalConfigPath: () => join(root, "leak-guard.json"),
+      reloadAll: async () => {},
+      notify: async () => {},
+    });
+
+    assert.ok(transformFn);
+
+    // Seed canned wraps so the transform takes the cached-wrap path (no real
+    // sandbox is spawned); syncDomains still records each server's requested domains.
+    const wrappedArgv = ["/bin/bash", "-c", "bwrap --ro-bind / / 'npx' '-y' 'exa-mcp'"];
+    mcpSandbox.__seedForTest("exa", { argv: wrappedArgv, env: {} });
+    mcpSandbox.__seedForTest("github", { argv: wrappedArgv, env: {} });
+    mcpSandbox.__seedForTest("orphan", { argv: wrappedArgv, env: {} });
+
+    const servers = new Map<string, Record<string, unknown>>([
+      ["exa", { type: "local", command: ["npx", "-y", "exa-mcp"] }],
+      ["github", { type: "local", command: ["node", "gh.js"] }],
+      ["orphan", { type: "local", command: ["node", "orphan.js"] }],
+    ]);
+    const editor = {
+      list: () => Array.from(servers.entries()),
+      remove: (name: string) => {
+        servers.delete(name);
+      },
+      update: (name: string, fn: (config: Record<string, unknown>) => void) => {
+        const config = servers.get(name);
+        if (config) fn(config);
+      },
+    };
+
+    transformFn!(editor);
+
+    // exa: keyed "EXA" in config, looked up case-insensitively -> its allowlist.
+    assert.deepEqual(mcpSandbox.__requestedDomainsForTest("exa"), ["example.com", "*.example.com"]);
+    // github: empty allowlist -> block-all (empty list reaches the sandbox layer).
+    assert.deepEqual(mcpSandbox.__requestedDomainsForTest("github"), []);
+    // orphan: sandboxed but no allowlist entry -> defaults to empty (block-all).
+    assert.deepEqual(mcpSandbox.__requestedDomainsForTest("orphan"), []);
+  } finally {
+    mcpSandbox.__resetForTest();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
