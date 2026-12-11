@@ -99,7 +99,7 @@ const PALETTE = {
 - **Semantic mapping**:
   - Green (`safe`): Protected, Sandboxed, Block (when blocking a leak vector), Installed, All checks passed
   - Amber (`caution`): Partially protected, No sandbox, Allowed (unisolated remote), Redact / Ask first / Allowlist, Unsaved changes, Restart OpenCode
-  - Red (`danger` / `open`): Blocked (on a server row), Disabled / Paused, Unrestricted / Off, High-severity finding, Config error
+  - Red (`danger` / `open`): Blocked (on a server row), Disabled / Paused, Unprotected, Unrestricted / Off, High-severity finding, Config error
 
 ---
 

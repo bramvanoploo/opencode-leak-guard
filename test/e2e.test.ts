@@ -548,7 +548,7 @@ test("E2E: project overrides fully override global, resetAll clears, setEnabled 
     assert.match(projectOff.message, /for this project/i);
     assert.equal(projectOff.status.enabled, false); // merged: the project's choice wins
     assert.equal(projectOff.status.globalConfig?.enabled, true);
-    assert.ok((projectOff.status.projectOverrideKeys ?? []).includes("enabled"));
+    assert.ok(!(projectOff.status.projectOverrideKeys ?? []).includes("enabled"));
     const projectSaved = JSON.parse(readFileSync(projectConfigPath, "utf8")) as { enabled?: boolean };
     assert.equal(projectSaved.enabled, false);
     const globalStillOn = JSON.parse(readFileSync(mock.globalConfigPath, "utf8")) as { enabled?: boolean };
@@ -810,6 +810,94 @@ test("E2E: enabling an unconfigured project automatically applies Maximum Lockdo
       assert.equal(res.status.config.webfetch.mode, "block");
       assert.equal(res.status.config.skills.mode, "block");
       assert.equal(res.status.config.llmGuard.localOnly, true);
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("E2E: project enable is recorded independently while global is on", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-proj-independent-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+  const projectConfigPath = join(projectDir, ".opencode", "leak-guard.json");
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanup = await (
+      plugin as unknown as { setup: (c: unknown) => Promise<(() => Promise<void>) | void> }
+    ).setup(mock.ctx);
+
+    try {
+      const rpc = mock.getRpc();
+      // Global ON, project config present but without an explicit enabled choice.
+      await rpc.setEnabled({ enabled: true });
+      mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+      writeFileSync(projectConfigPath, "{}");
+
+      // Enable the project while global is ON — this must stick (the reported bug).
+      const res = (await rpc.setEnabled({ enabled: true, scope: "project" })) as LeakGuardActionResult;
+      assert.equal(res.ok, true);
+      assert.equal(res.status.projectEnabled, true);
+      const projectSaved = JSON.parse(readFileSync(projectConfigPath, "utf8")) as { enabled?: boolean };
+      assert.equal(projectSaved.enabled, true);
+      // The project's choice did not touch the global switch.
+      const globalSaved = JSON.parse(readFileSync(mock.globalConfigPath, "utf8")) as { enabled?: boolean };
+      assert.equal(globalSaved.enabled, true);
+
+      // Independence: toggling global OFF must not erase the project's own choice.
+      const offRes = (await rpc.setEnabled({ enabled: false })) as LeakGuardActionResult;
+      assert.equal(offRes.ok, true);
+      assert.equal(offRes.status.projectEnabled, true);
+    } finally {
+      await cleanup?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("E2E: global-scope actions report the project-merged config, not global-only", async () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-e2e-global-merge-"));
+  const projectDir = join(root, "project");
+  const mock = createMockPluginContext(root, projectDir);
+  const projectConfigPath = join(projectDir, ".opencode", "leak-guard.json");
+
+  try {
+    const plugin = createLeakGuardPlugin({ env: { ...process.env, XDG_CONFIG_HOME: root } });
+    const cleanup = await (
+      plugin as unknown as { setup: (c: unknown) => Promise<(() => Promise<void>) | void> }
+    ).setup(mock.ctx);
+
+    try {
+      const rpc = mock.getRpc();
+      // Global: balanced and on. Project: explicit lockdown override, on.
+      await rpc.applyPreset({ preset: "balanced", scope: "global" });
+      mkdirSync(join(projectDir, ".opencode"), { recursive: true });
+      writeFileSync(projectConfigPath, JSON.stringify({ preset: "lockdown", enabled: true }));
+      // status() re-merges on every call, so the plugin sees the project config now.
+      const merged = (await rpc.status()) as LeakGuardStatusPayload;
+      assert.equal(merged.config.preset, "lockdown");
+      assert.equal(merged.globalConfig?.preset, "balanced");
+
+      // A global-scope toggle must report the project-merged config — the project's
+      // preset still governs this session — not the global-only one. Otherwise the
+      // GUI's pill/titlebar colors flip to the global preset until the next poll.
+      const toggle = (await rpc.setEnabled({ enabled: true })) as LeakGuardActionResult;
+      assert.equal(toggle.ok, true);
+      assert.equal(toggle.status.config.preset, "lockdown");
+      assert.equal(toggle.status.globalConfig?.preset, "balanced");
+
+      // Same for a global preset change: the merged config keeps the project's
+      // lockdown and the project file stays untouched.
+      const applied = (await rpc.applyPreset({ preset: "audit-only", scope: "global" })) as LeakGuardActionResult;
+      assert.equal(applied.ok, true);
+      assert.equal(applied.status.config.preset, "lockdown");
+      assert.equal(applied.status.globalConfig?.preset, "audit-only");
+      const projectSaved = JSON.parse(readFileSync(projectConfigPath, "utf8")) as { preset?: string };
+      assert.equal(projectSaved.preset, "lockdown");
     } finally {
       await cleanup?.();
     }

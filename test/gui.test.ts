@@ -16,6 +16,29 @@ interface MockGuiTokens {
   StyleToken: { id: string };
 }
 
+/** Raw DOM listeners attached through solid-js/web's module-level addEventListener. */
+interface RawClick {
+  el: unknown;
+  handler: (e?: unknown) => void;
+}
+
+/** Recursively collect the text nodes under a mock element so we can match section titles. */
+function collectText(node: unknown): string {
+  if (typeof node === "string") return node;
+  if (node && typeof node === "object") {
+    const children = (node as { children?: unknown }).children;
+    if (Array.isArray(children)) return children.map(collectText).join(" ");
+  }
+  return "";
+}
+
+/** Click the collapsible-section title row (a raw <button>) whose subtree contains `titleText`. */
+function clickSectionTitle(rawClicks: RawClick[], titleText: string) {
+  const entry = rawClicks.find((rc) => collectText(rc.el).includes(titleText));
+  assert.ok(entry, `expected a clickable section title containing "${titleText}"`);
+  entry.handler();
+}
+
 function createMockUi(rendered?: Array<{ ui: string; props: Record<string, unknown> }>) {
   const uiComp = (name: string) => (props: Record<string, unknown>) => {
     rendered?.push({ ui: name, props });
@@ -40,8 +63,10 @@ async function withMockedGuiModule(
   fn: (
     loadGui: () => { default: { setup: (ctx: unknown) => void } },
     tokens: MockGuiTokens,
+    rawClicks: RawClick[],
   ) => Promise<void>,
 ) {
+  const rawClicks: RawClick[] = [];
   const Module = require("node:module");
   const originalLoad = Module._load;
 
@@ -135,7 +160,9 @@ async function withMockedGuiModule(
         },
         setStyleProperty: () => {},
         setAttribute: () => {},
-        addEventListener: () => {},
+        addEventListener: (el: unknown, type: string, handler: (e?: unknown) => void) => {
+          if (type === "click") rawClicks.push({ el, handler });
+        },
       };
     }
     return originalLoad.call(this, request, parent, isMain);
@@ -148,7 +175,7 @@ async function withMockedGuiModule(
   };
 
   try {
-    await fn(loadGui, tokens);
+    await fn(loadGui, tokens, rawClicks);
   } finally {
     Module._load = originalLoad;
   }
@@ -185,7 +212,14 @@ function createHarness(
     statusPayload.config.loadProjectConfig = options.loadProjectConfig;
   }
   const launched: string[] = [];
-  const toasts: Array<{ description?: string; variant?: string }> = [];
+  type CapturedToast = {
+    title?: string;
+    description?: string;
+    variant?: string;
+    duration?: number;
+    actions?: Array<{ label: string; run: () => void }>;
+  };
+  const toasts: CapturedToast[] = [];
   const rpcCalls: string[] = [];
   // Per-call routing options (the 2nd RPC argument) so tests can assert which
   // directory each call targets — the client half of multi-instance RPC routing.
@@ -234,6 +268,10 @@ function createHarness(
       statusPayload.config.preset = args.preset;
       return { ok: true, message: "Preset applied", status: statusPayload };
     },
+    saveCustomPreset: async (args: { name: string; config?: LeakGuardConfig; scope?: "global" | "project" }, opts?: unknown) => {
+      record("saveCustomPreset", args, opts);
+      return { ok: true, message: "Saved", status: statusPayload };
+    },
     clearLogs: async (_input: unknown, opts?: unknown) => {
       record("clearLogs", _input, opts);
       return { ok: true, message: "Cleared", status: statusPayload };
@@ -264,7 +302,7 @@ function createHarness(
     },
     system: { copy: async () => {}, openExternal: async () => {} },
     layout: { settings: () => {} },
-    toast: { show: (opts: { description?: string; variant?: string }) => toasts.push(opts) },
+    toast: { show: (opts: CapturedToast) => toasts.push(opts) },
     client: { rpc: () => rpcProxy },
     ui: createMockUi(renderedUi),
     add: (token: unknown, item: unknown) => {
@@ -292,7 +330,7 @@ function createHarness(
 
 describe("gui bundle", () => {
   it("renders redesigned SettingsPage sections, presets, rule editors, and opens leak-guard.json", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       mod.default.setup(h.buildCtx(tokens));
@@ -321,6 +359,12 @@ describe("gui bundle", () => {
       assert.ok(tree.includes("AI Privacy & Secret Scanning"));
       assert.ok(tree.includes("OpenCode Security Check"));
       assert.ok(!tree.includes("Display & Controls"));
+
+      // AI Privacy is collapsed by default; expand it to reach the local-only switch.
+      // renderedUi is NOT cleared here: the later "Open leak-guard.json" assertion needs the
+      // Display & Controls components captured by the info-tab render above.
+      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
 
       const localOnlySwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Local-only AI models",
@@ -364,27 +408,248 @@ describe("gui bundle", () => {
     });
   });
 
-  it("shows Partially protected hero badge when audit-only or secret scanning is off", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+  it("shows the right hero protection badge for each preset and secret-scan state", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
-      h.statusPayload.config.preset = "audit-only";
-      h.statusPayload.config.llmGuard.secretScan = "off";
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
 
-      const tree = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "channel-policies" }));
+      const render = () => JSON.stringify(h.addedSettingsPages[0]!.render({ target: "channel-policies" }));
+
+      // Audit-only blocks nothing → Unprotected (red).
+      h.statusPayload.config.preset = "audit-only";
+      h.statusPayload.config.llmGuard.secretScan = "block";
+      let tree = render();
+      assert.ok(tree.includes("Unprotected"));
+      assert.ok(!tree.includes("Partially protected"));
+
+      // Balanced allows guarded web fetches → Partially protected (orange).
+      h.statusPayload.config.preset = "balanced";
+      tree = render();
       assert.ok(tree.includes("Partially protected"));
-      assert.ok(!tree.includes('"label":"Protected"'));
+
+      // Maximum lockdown with secret scanning on → Protected (green).
+      h.statusPayload.config.preset = "lockdown";
+      tree = render();
+      assert.ok(tree.includes("Protected"));
+      assert.ok(!tree.includes("Partially protected"));
+
+      // Secret scanning off downgrades lockdown to Partially protected.
+      h.statusPayload.config.llmGuard.secretScan = "off";
+      tree = render();
+      assert.ok(tree.includes("Partially protected"));
+    });
+  });
+
+  it("maps Quick Protection Levels presets to protection-level card colors", async () => {
+    await withMockedGuiModule(async (loadGui) => {
+      const mod = loadGui() as unknown as {
+        presetProtectionTone: (preset: { id: string; config: unknown }) => "safe" | "caution" | "danger";
+      };
+      assert.strictEqual(typeof mod.presetProtectionTone, "function");
+      const tone = mod.presetProtectionTone;
+
+      // Built-ins mirror the hero badge: lockdown=green, balanced=orange, audit-only=red.
+      const none = {};
+      assert.strictEqual(tone({ id: "lockdown", config: none }), "safe");
+      assert.strictEqual(tone({ id: "balanced", config: none }), "caution");
+      assert.strictEqual(tone({ id: "audit-only", config: none }), "danger");
+
+      // Custom presets are always orange (caution), regardless of what they block.
+      const auditLike = {
+        websearch: { mode: "allow" },
+        webfetch: { mode: "allow" },
+        references: { mode: "allow" },
+        integrations: { mode: "allow" },
+        skills: { mode: "allow" },
+        push: { mode: "allow" },
+        llmGuard: { secretScan: "off", localOnly: false },
+      };
+      assert.strictEqual(tone({ id: "custom-audit", config: auditLike }), "caution");
+
+      const lockdownLike = {
+        ...auditLike,
+        webfetch: { mode: "block" },
+        llmGuard: { secretScan: "on", localOnly: true },
+      };
+      assert.strictEqual(tone({ id: "custom-lock", config: lockdownLike }), "caution");
+
+      const partial = { ...auditLike, websearch: { mode: "block" } };
+      assert.strictEqual(tone({ id: "custom-partial", config: partial }), "caution");
+    });
+  });
+
+  it("colors the bubble/header icon and scope toggle rows from the active preset, gray when disabled", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+      const pill = () =>
+        h.addedPills[0]!.show({}) as {
+          label: string;
+          tone?: string;
+          rows: Array<{ id?: string; tone?: string }>;
+        };
+      const titlebar = () => h.addedTitlebarItems[0]!() as { label: string };
+
+      // Built-in presets drive the icon color: lockdown=green, balanced=orange, audit-only=red.
+      h.statusPayload.config.preset = "lockdown";
+      assert.equal(pill().tone, "success");
+      assert.equal(titlebar().label, "Leak Guard active");
+
+      h.statusPayload.config.preset = "balanced";
+      assert.equal(pill().tone, "warning");
+      assert.equal(titlebar().label, "Leak Guard warnings");
+
+      h.statusPayload.config.preset = "audit-only";
+      assert.equal(pill().tone, "danger");
+      assert.equal(titlebar().label, "Leak Guard (audit only)");
+
+      // Custom presets are always orange.
+      const customConfig = { ...createDefaultConfig(), preset: "custom:test" };
+      h.statusPayload.config.customPresets = [{ id: "custom:test", name: "Test", config: customConfig }];
+      h.statusPayload.config.preset = "custom:test";
+      assert.equal(pill().tone, "warning");
+
+      // Both guards disabled → gray icon (no tone), titlebar reports off.
+      h.statusPayload.enabled = false;
+      h.statusPayload.config.enabled = false;
+      h.statusPayload.config.preset = "lockdown";
+      assert.equal(pill().tone, undefined);
+      assert.equal(titlebar().label, "Leak Guard off");
+
+      // Scope toggle rows reflect their own preset color; gray when that scope is off.
+      h.statusPayload.enabled = true;
+      h.statusPayload.config.enabled = true;
+      h.statusPayload.config.preset = "lockdown";
+      h.statusPayload.projectEnabled = true;
+      let rows = pill().rows;
+      assert.equal(rows.find((r) => r.id === "toggle-project")?.tone, "success");
+      assert.equal(rows.find((r) => r.id === "toggle-global")?.tone, "success");
+
+      h.statusPayload.projectEnabled = false;
+      rows = pill().rows;
+      assert.equal(rows.find((r) => r.id === "toggle-project")?.tone, undefined);
+      assert.equal(rows.find((r) => r.id === "toggle-global")?.tone, "success");
+    });
+  });
+
+  it("project preset trumps global for the bubble/header icon while each toggle keeps its own color", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      // Project merged config is lockdown (project wins); global stays balanced.
+      h.statusPayload.config = { ...createDefaultConfig(), preset: "lockdown", enabled: true };
+      h.statusPayload.globalConfig = { ...createDefaultConfig(), preset: "balanced", enabled: true };
+      h.statusPayload.enabled = true;
+      h.statusPayload.projectEnabled = true;
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pill = () =>
+        h.addedPills[0]!.show({}) as {
+          tone?: string;
+          rows: Array<{ id?: string; tone?: string }>;
+        };
+      const titlebar = () => h.addedTitlebarItems[0]!() as { label: string };
+
+      // The effective (project) preset drives the bubble/header icon: green, not global's orange.
+      assert.equal(pill().tone, "success");
+      assert.equal(titlebar().label, "Leak Guard active");
+
+      // Each toggle row keeps its own scope's color: project=lockdown green, global=balanced orange.
+      const rows = pill().rows;
+      assert.equal(rows.find((r) => r.id === "toggle-project")?.tone, "success");
+      assert.equal(rows.find((r) => r.id === "toggle-global")?.tone, "warning");
+    });
+  });
+
+  it("falls back to the global preset color when the project is off but global is on", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      // Project disabled (merged enabled=false, still lockdown); global on at balanced.
+      h.statusPayload.config = { ...createDefaultConfig(), preset: "lockdown", enabled: false };
+      h.statusPayload.globalConfig = { ...createDefaultConfig(), preset: "balanced", enabled: true };
+      h.statusPayload.enabled = false;
+      h.statusPayload.projectEnabled = false;
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const pill = () =>
+        h.addedPills[0]!.show({}) as {
+          tone?: string;
+          rows: Array<{ id?: string; tone?: string }>;
+        };
+      const titlebar = () => h.addedTitlebarItems[0]!() as { label: string };
+
+      // Global governs when the project is off: balanced => orange, not gray.
+      assert.equal(pill().tone, "warning");
+      assert.equal(titlebar().label, "Leak Guard warnings");
+
+      // Project toggle stays gray (off); global toggle keeps its own balanced orange.
+      const rows = pill().rows;
+      assert.equal(rows.find((r) => r.id === "toggle-project")?.tone, undefined);
+      assert.equal(rows.find((r) => r.id === "toggle-global")?.tone, "warning");
+    });
+  });
+
+  it("offers to switch to an identical preset instead of saving a duplicate", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      // Balanced policy, but the selected preset is lockdown: the config differs from the
+      // selected preset (so the save button shows) yet is identical to the Balanced preset.
+      h.statusPayload.config = { ...createDefaultConfig(), preset: "lockdown" };
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Global tab renders the hero with Quick Protection Levels + the save form.
+      h.addedSettingsPages[0]!.render({ target: "global" });
+      const openBtn = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props.children === "Save current as preset",
+      );
+      assert.ok(openBtn);
+      (openBtn.props.onClick as () => void)();
+
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "global" });
+      const nameInput = h.renderedUi.find(
+        (c) => c.ui === "TextInput" && c.props.label === "Custom preset name",
+      );
+      assert.ok(nameInput);
+      (nameInput.props.onInput as (v: string) => void)("My Copy");
+      const saveBtn = h.renderedUi.find(
+        (c) => c.ui === "Button" && c.props.children === "Save preset",
+      );
+      assert.ok(saveBtn);
+      (saveBtn.props.onClick as () => void)();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Identical config → no saveCustomPreset call, offer to switch instead.
+      assert.equal(h.rpcCalls.includes("saveCustomPreset"), false);
+      const offer = h.toasts.find((t) => t.description?.includes('matches the "Balanced"'));
+      assert.ok(offer);
+      const switchAction = offer?.actions?.find((a) => a.label === "Switch to Balanced");
+      assert.ok(switchAction);
+      switchAction!.run();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(h.rpcCalls.includes("applyPreset:balanced"));
     });
   });
 
   it("RuleListEditor merges multi-entry paste and skips duplicates", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      // Data Leak Rules is collapsed by default; expand it to reach the rule editors.
+      clickSectionTitle(rawClicks, "Data Leak Rules");
+      h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
 
       const input = h.renderedUi.find(
@@ -415,7 +680,7 @@ describe("gui bundle", () => {
   });
 
   it("ignores config edits before the first status load", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness({ statusImpl: () => new Promise<LeakGuardStatusPayload>(() => {}) });
       mod.default.setup(h.buildCtx(tokens));
@@ -433,13 +698,17 @@ describe("gui bundle", () => {
     });
   });
 
-  it("validates Approved private AI servers, triggers Apply Hardened Config, and syncs ComposerPill & TitlebarItem", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+  it("validates Approved private AI servers and syncs ComposerPill & TitlebarItem", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       h.statusPayload.config.llmGuard.localOnly = true;
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
+      // AI Privacy is collapsed by default; expand it to reach the private-server editor.
+      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
+      h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
 
       // Invalid private AI server URL must show error toast and skip updateConfig
@@ -464,33 +733,26 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 10));
       assert.ok(h.statusPayload.config.llmGuard.allowedBaseUrls.includes("http://localhost:11434"));
 
-      // Apply Hardened Config button invokes applyHardening RPC
-      const hardenBtn = h.renderedUi.find(
-        (c) => c.ui === "Button" && c.props.children === "Apply Hardened Config",
-      );
-      assert.ok(hardenBtn);
-      (hardenBtn.props.onClick as () => void)();
-      await new Promise((r) => setTimeout(r, 10));
-      assert.ok(h.rpcCalls.includes("applyHardening"));
-
       // ComposerPill and TitlebarItem reflect protection state
-      const pillActive = h.addedPills[0]!.show({}) as { label: string; tone: string };
-      assert.equal(pillActive.label, "Leak Guard");
-      assert.equal(pillActive.tone, "success");
-      const titlebarActive = h.addedTitlebarItems[0]!() as { label: string };
-      assert.equal(titlebarActive.label, "Leak Guard active");
+      h.statusPayload.config.preset = "lockdown";
+      h.statusPayload.config.llmGuard.secretScan = "block";
+      const pillProtected = h.addedPills[0]!.show({}) as { label: string; tone: string };
+      assert.equal(pillProtected.label, "Leak Guard");
+      assert.equal(pillProtected.tone, "success");
+      const titlebarProtected = h.addedTitlebarItems[0]!() as { label: string };
+      assert.equal(titlebarProtected.label, "Leak Guard active");
 
       h.statusPayload.config.preset = "audit-only";
-      const pillPartial = h.addedPills[0]!.show({}) as { label: string; tone: string };
-      assert.equal(pillPartial.label, "Leak Guard (partial)");
-      assert.equal(pillPartial.tone, "warning");
-      const titlebarPartial = h.addedTitlebarItems[0]!() as { label: string };
-      assert.equal(titlebarPartial.label, "Leak Guard warnings (partial)");
+      const pillUnprotected = h.addedPills[0]!.show({}) as { label: string; tone: string };
+      assert.equal(pillUnprotected.label, "Leak Guard (audit only)");
+      assert.equal(pillUnprotected.tone, "danger");
+      const titlebarUnprotected = h.addedTitlebarItems[0]!() as { label: string };
+      assert.equal(titlebarUnprotected.label, "Leak Guard (audit only)");
     });
   });
 
   it("project tab renders the project view and hides the Settings & Info sections", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       // One companion makes "OpenCode Security Suite" render on the Settings & Info
@@ -543,7 +805,7 @@ describe("gui bundle", () => {
   });
 
   it("bubble offers per-scope enable/disable toggles", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       h.statusPayload.projectEnabled = true;
@@ -559,10 +821,10 @@ describe("gui bundle", () => {
       assert.ok(globalRow, "bubble shows the global enable/disable toggle");
       assert.equal(projectRow!.label, "Turn off Leak Guard for this project");
       assert.equal(projectRow!.detail, "On");
-      assert.equal(projectRow!.tone, "success", "enabled toggle icon matches the bubble's protected color");
+      assert.equal(projectRow!.tone, "warning", "enabled toggle icon takes its scope's preset color");
       assert.equal(globalRow!.label, "Turn off Leak Guard globally");
       assert.equal(globalRow!.detail, "On");
-      assert.equal(globalRow!.tone, "success", "enabled toggle icon matches the bubble's protected color");
+      assert.equal(globalRow!.tone, "warning", "enabled toggle icon takes its scope's preset color");
       const separatorTopIndex = pill.rows.findIndex((r) => r.id === "separator-top");
       assert.ok(separatorTopIndex >= 0, "separator row renders above the toggles");
       assert.ok(
@@ -594,8 +856,8 @@ describe("gui bundle", () => {
     });
   });
 
-  it("shows the danger icon state on disabled scope toggles", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+  it("shows the gray icon state on disabled scope toggles", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       // Disable both scopes before the first status refresh so the bubble renders off.
@@ -612,15 +874,15 @@ describe("gui bundle", () => {
       const globalRow = pill.rows.find((r) => r.id === "toggle-global");
       assert.ok(projectRow, "bubble still shows the project toggle when disabled");
       assert.ok(globalRow, "bubble still shows the global toggle when disabled");
-      assert.equal(projectRow!.tone, "danger", "disabled project toggle shows the danger icon");
+      assert.equal(projectRow!.tone, undefined, "disabled project toggle shows the gray icon");
       assert.equal(projectRow!.detail, "Off");
-      assert.equal(globalRow!.tone, "danger", "disabled global toggle shows the danger icon");
+      assert.equal(globalRow!.tone, undefined, "disabled global toggle shows the gray icon");
       assert.equal(globalRow!.detail, "Off");
     });
   });
 
   it("keeps the project toggle off when only global is enabled", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       // Global enabled, but the project has no own enabled choice (projectEnabled undefined).
@@ -639,18 +901,37 @@ describe("gui bundle", () => {
       assert.equal(globalRow!.detail, "On", "global toggle is on");
       assert.equal(projectRow!.label, "Enable Leak Guard for this project");
       assert.equal(projectRow!.detail, "Off", "project toggle stays off when only global is enabled");
-      assert.equal(projectRow!.tone, "danger");
+      assert.equal(projectRow!.tone, undefined, "off project toggle shows the gray icon");
+    });
+  });
+
+  it("bubble menu shows the project preset row whenever project scope is active", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+      mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 15));
+      const pill = h.addedPills[0]!.show({}) as {
+        rows: Array<{ id: string; label?: string }>;
+      };
+      const row = Array.isArray(pill.rows) ? pill.rows.find((r) => r.id === "project-preset") : undefined;
+      assert.ok(row, "project-preset row should render when project scope is active even without overrides");
+      assert.ok((row?.label ?? "").startsWith("Project: "));
     });
   });
 
   it("promotes the project-management toggle and warns when disabling", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness({ projectConfigCount: 2 });
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
 
       // The master switch lives in the Advanced protection options drawer.
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
+      // AI Privacy is collapsed by default; expand it to reach the drawer toggle.
+      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
+      h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
       const drawer = h.renderedUi.find(
         (c) => c.ui === "Button" && c.props.children === "Advanced protection options",
@@ -686,7 +967,7 @@ describe("gui bundle", () => {
   });
 
   it("hides per-project scope tabs when project management is off", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness({ loadProjectConfig: false });
       mod.default.setup(h.buildCtx(tokens));
@@ -699,6 +980,10 @@ describe("gui bundle", () => {
       assert.equal(folderTabs.length, 0, "no project scope tabs when management is off");
 
       // The master switch itself stays reachable so it can be re-enabled.
+      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
+      // AI Privacy is collapsed by default; expand it to reach the drawer toggle.
+      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
+      h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
       const drawer = h.renderedUi.find(
         (c) => c.ui === "Button" && c.props.children === "Advanced protection options",
@@ -715,7 +1000,7 @@ describe("gui bundle", () => {
   });
 
   it("hides the bubble's project toggle row when project management is off", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness({ loadProjectConfig: false });
       mod.default.setup(h.buildCtx(tokens));
@@ -736,7 +1021,7 @@ describe("gui bundle", () => {
   });
 
   it("routes project-tab RPC to the project directory and keeps global-only RPC on the session directory", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       // The session is rooted at /proj but its project worktree is /proj-worktree, so
       // the project tab's directory differs from the raw session directory — that is
@@ -771,6 +1056,10 @@ describe("gui bundle", () => {
       };
 
       // Global tab: a saved field targets the session directory with scope "global".
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      // Data Leak Rules is collapsed by default; expand it once — the signal carries over to the project tab.
+      clickSectionTitle(rawClicks, "Data Leak Rules");
+      h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       const globalEditor = blockedEditor();
       (globalEditor.input.props.onInput as (v: string) => void)("global.example");
@@ -807,7 +1096,7 @@ describe("gui bundle", () => {
   });
 
   it("shows combined tool access toggles with a filter on every scope tab", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       h.statusPayload.availableTools = [
@@ -826,6 +1115,11 @@ describe("gui bundle", () => {
 
       // Global tab: the combined list has Enabled + Search switches per tool. The
       // default balanced config treats websearch + codesearch as search, disables nothing.
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      // Data Leak Rules and Agent tools are collapsible sections, collapsed by default; expand them to reach the controls.
+      clickSectionTitle(rawClicks, "Data Leak Rules");
+      clickSectionTitle(rawClicks, "Agent tools");
+      h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       const searchToggle = findSwitch("Use websearch for web or code search");
       assert.ok(searchToggle, "search switch renders on Global tab");
@@ -911,7 +1205,7 @@ describe("gui bundle", () => {
   });
 
   it("renders individual integration toggles on Global and Project tabs", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       h.statusPayload.config.integrations = {
@@ -941,6 +1235,10 @@ describe("gui bundle", () => {
 
       // Global tab: toggle context7 OFF -> adds to global disabledIds.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      // Data Leak Rules is collapsed by default; expand it to reach the integration toggles.
+      clickSectionTitle(rawClicks, "Data Leak Rules");
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       const globalSwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Allow integration context7",
       );
@@ -966,11 +1264,7 @@ describe("gui bundle", () => {
         ),
         undefined,
       );
-      const connectMethodsBtn = h.renderedUi.find(
-        (c) => c.ui === "Button" && c.props.children === "Connection methods",
-      );
-      assert.ok(connectMethodsBtn, "Connection methods toggle button renders");
-      (connectMethodsBtn.props.onClick as () => void)();
+      clickSectionTitle(rawClicks, "Connection methods");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       await new Promise((r) => setTimeout(r, 10));
@@ -1003,7 +1297,7 @@ describe("gui bundle", () => {
   });
 
   it("shows Modified from preset badge for changed options and renders custom presets on both tabs", async () => {
-    await withMockedGuiModule(async (loadGui, tokens) => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
       // Balanced preset has websearch.mode = "block"; change it to "allow" to trigger Modified badge.
@@ -1024,6 +1318,10 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      // Data Leak Rules is collapsed by default; expand it so the modified-row badge renders.
+      clickSectionTitle(rawClicks, "Data Leak Rules");
+      h.renderedUi.length = 0;
       const globalTree = JSON.stringify(
         h.addedSettingsPages[0]!.render({ target: "channel-policies" }),
       );

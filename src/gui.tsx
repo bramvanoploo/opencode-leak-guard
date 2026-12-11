@@ -19,8 +19,10 @@ function formatLogTimestamp(ts: string): string {
 }
 import {
   cloneConfig,
+  countPresetDeviations,
   createDefaultConfig,
   findPresetByName,
+  getPresetById,
   INTEGRATION_CONNECT_METHODS,
   isRecord,
   LOCAL_SERVICE_INTEGRATIONS,
@@ -162,6 +164,28 @@ const PALETTE = {
   danger: { color: "#d0605e", rgb: "185, 74, 72" },
   info: { color: "#8a99ad", rgb: "130, 145, 165" },
 } as const;
+
+// Maps a preset to the protection-level color used by its Quick Protection Levels card.
+// Built-ins mirror the hero badge; custom presets are always orange (caution).
+export function presetProtectionTone(preset: { id: string; config: CustomPresetDefinition["config"] }): "safe" | "caution" | "danger" {
+  if (preset.id === "lockdown") return "safe";
+  if (preset.id === "balanced") return "caution";
+  if (preset.id === "audit-only") return "danger";
+  return "caution";
+}
+
+// Resolves the protection tone of the preset a config selects. Drives the bubble/header
+// icon color and the per-scope toggle rows, so each reflects its own active preset.
+function resolvePresetTone(cfg: LeakGuardConfig): "safe" | "caution" | "danger" {
+  const preset = getPresetById(cfg.preset ?? "balanced", cfg.customPresets ?? []);
+  return preset ? presetProtectionTone(preset) : "caution";
+}
+
+// Maps a protection tone to a composer-pill tone. The inactive/gray state has no pill
+// tone; callers omit the tone (undefined) so the host renders the muted gray icon.
+function toneToPillTone(tone: "safe" | "caution" | "danger"): ComposerPillTone {
+  return tone === "safe" ? "success" : tone === "caution" ? "warning" : "danger";
+}
 
 const AUDIT_SEVERITY_STYLES = {
   high: {
@@ -470,7 +494,33 @@ function CardHeader(props: {
   description?: string;
   badge?: { tone: BadgeTone; label: string; dot?: boolean };
   actions?: JSX.Element;
+  /** Collapsible sections: render the title block as a toggle button; titleExpanded drives the ▾/▸ glyph. */
+  onTitleClick?: () => void;
+  titleExpanded?: boolean;
 }) {
+  const titleRow = (
+    <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
+      <Show when={props.onTitleClick}>
+        <span style={{ "font-size": "12px", opacity: 0.7 }}>{props.titleExpanded ? "▾" : "▸"}</span>
+      </Show>
+      <Show when={props.icon && props.ui.Icon}>
+        <span style={{ display: "inline-flex", opacity: 0.85 }}>
+          <props.ui.Icon name={props.icon!} size="normal" />
+        </span>
+      </Show>
+      <div style={{ "font-weight": 600, "font-size": "14px" }}>{props.title}</div>
+      <Show when={props.badge}>
+        {(b) => <StatusBadge tone={b().tone} label={b().label} dot={b().dot} />}
+      </Show>
+    </div>
+  );
+  const descriptionRow = (
+    <Show when={props.description}>
+      <div style={{ "font-size": "12px", opacity: 0.72, "line-height": "1.45", "margin-top": "3px" }}>
+        {props.description}
+      </div>
+    </Show>
+  );
   return (
     <div
       style={{
@@ -481,24 +531,29 @@ function CardHeader(props: {
         "flex-wrap": "wrap",
       }}
     >
-      <div style={{ flex: "1 1 240px" }}>
-        <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
-          <Show when={props.icon && props.ui.Icon}>
-            <span style={{ display: "inline-flex", opacity: 0.85 }}>
-              <props.ui.Icon name={props.icon!} size="normal" />
-            </span>
-          </Show>
-          <div style={{ "font-weight": 600, "font-size": "14px" }}>{props.title}</div>
-          <Show when={props.badge}>
-            {(b) => <StatusBadge tone={b().tone} label={b().label} dot={b().dot} />}
-          </Show>
+      {props.onTitleClick ? (
+        <button
+          type="button"
+          onClick={props.onTitleClick}
+          style={{
+            flex: "1 1 240px",
+            background: "transparent",
+            border: "none",
+            padding: 0,
+            color: "inherit",
+            cursor: "pointer",
+            "text-align": "left",
+          }}
+        >
+          {titleRow}
+          {descriptionRow}
+        </button>
+      ) : (
+        <div style={{ flex: "1 1 240px" }}>
+          {titleRow}
+          {descriptionRow}
         </div>
-        <Show when={props.description}>
-          <div style={{ "font-size": "12px", opacity: 0.72, "line-height": "1.45", "margin-top": "3px" }}>
-            {props.description}
-          </div>
-        </Show>
-      </div>
+      )}
       <Show when={props.actions !== undefined}>
         <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
           {props.actions}
@@ -577,6 +632,40 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
   const sortedA = [...a].sort();
   const sortedB = [...b].sort();
   return sortedA.every((val, i) => val === sortedB[i]);
+}
+
+type PresetPolicyFields = Pick<
+  LeakGuardConfig,
+  "websearch" | "webfetch" | "references" | "integrations" | "skills" | "agents" | "push" | "llmGuard"
+>;
+
+// True when two configs differ in any protection policy field (ignores preset/enabled/UI prefs).
+function presetPolicyDiffer(a: PresetPolicyFields, b: PresetPolicyFields): boolean {
+  return (
+    a.websearch.mode !== b.websearch.mode ||
+    !sameStringList(a.websearch.blockedTools, b.websearch.blockedTools) ||
+    a.webfetch.mode !== b.webfetch.mode ||
+    a.webfetch.maxRedirects !== b.webfetch.maxRedirects ||
+    a.webfetch.blockPrivateIps !== b.webfetch.blockPrivateIps ||
+    !sameStringList(a.webfetch.allowedDomains, b.webfetch.allowedDomains) ||
+    !sameStringList(a.webfetch.deniedDomains, b.webfetch.deniedDomains) ||
+    a.references.mode !== b.references.mode ||
+    !sameStringList(a.references.allowedUrls, b.references.allowedUrls) ||
+    a.integrations.mode !== b.integrations.mode ||
+    !sameStringList(a.integrations.allowedIds, b.integrations.allowedIds) ||
+    !sameStringList(a.integrations.disabledIds, b.integrations.disabledIds) ||
+    !sameStringList(a.integrations.connectDisabledIds, b.integrations.connectDisabledIds) ||
+    !sameStringList(a.integrations.disabledConnectMethods, b.integrations.disabledConnectMethods) ||
+    a.skills.mode !== b.skills.mode ||
+    !sameStringList(a.skills.allowedIds, b.skills.allowedIds) ||
+    !sameStringList(a.agents.disabledTools, b.agents.disabledTools) ||
+    a.push.mode !== b.push.mode ||
+    a.llmGuard.secretScan !== b.llmGuard.secretScan ||
+    a.llmGuard.localOnly !== b.llmGuard.localOnly ||
+    !sameStringList(a.llmGuard.customPatterns, b.llmGuard.customPatterns) ||
+    !sameStringList(a.llmGuard.allowedProviders, b.llmGuard.allowedProviders) ||
+    !sameStringList(a.llmGuard.allowedBaseUrls, b.llmGuard.allowedBaseUrls)
+  );
 }
 
 function SettingRow(props: {
@@ -676,10 +765,21 @@ button[aria-label^="Leak Guard off"],
 button[aria-label^="Leak Guard off"] *,
 button[title^="Leak Guard off"],
 button[title^="Leak Guard off"] * {
-  color: #b94a48 !important;
+  color: #808080 !important;
 }
 button[aria-label^="Leak Guard off"],
 button[title^="Leak Guard off"] {
+  background-color: rgba(128, 128, 128, 0.12) !important;
+  border-color: rgba(128, 128, 128, 0.28) !important;
+}
+button[aria-label^="Leak Guard (audit only)"],
+button[aria-label^="Leak Guard (audit only)"] *,
+button[title^="Leak Guard (audit only)"],
+button[title^="Leak Guard (audit only)"] * {
+  color: #b94a48 !important;
+}
+button[aria-label^="Leak Guard (audit only)"],
+button[title^="Leak Guard (audit only)"] {
   background-color: rgba(185, 74, 72, 0.12) !important;
   border-color: rgba(185, 74, 72, 0.28) !important;
 }
@@ -916,8 +1016,11 @@ export default Plugin.define({
     const [auditSearch, setAuditSearch] = createSignal("");
     const [auditExpanded, setAuditExpanded] = createSignal(false);
     const [logsExpanded, setLogsExpanded] = createSignal(false);
+    const [toolsExpanded, setToolsExpanded] = createSignal(false);
     const [advancedOpen, setAdvancedOpen] = createSignal(false);
     const [connectMethodsOpen, setConnectMethodsOpen] = createSignal(false);
+    const [rulesExpanded, setRulesExpanded] = createSignal(false);
+    const [aiPrivacyExpanded, setAiPrivacyExpanded] = createSignal(false);
     const [savePresetOpen, setSavePresetOpen] = createSignal(false);
     const [savePresetName, setSavePresetName] = createSignal("");
     // Redirect-hops field draft: null follows the saved config, a string means mid-edit.
@@ -989,27 +1092,37 @@ export default Plugin.define({
     const targetRpcOptions = () =>
       isProjectTab() ? rpcOptions(activeTab()) : rpcOptions();
 
-    const refreshTabStatus = async (directory: string) => {
+    // A per-project instance can blip while it starts or is busy; retry a couple of
+    // times before surfacing the error so a transient failure doesn't stick until the
+    // user presses Retry.
+    const refreshTabStatus = async (directory: string, attempt = 0) => {
       const prev = tabStatusState();
       if (!prev || prev.dir !== directory) setTabStatusState({ dir: directory, state: "loading" });
       try {
         const next = (await rpc().status({}, rpcOptions(directory))) as LeakGuardStatusPayload;
         setTabStatusState({ dir: directory, state: "ok", payload: next });
       } catch {
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          await refreshTabStatus(directory, attempt + 1);
+          return;
+        }
         setTabStatusState({ dir: directory, state: "error" });
       }
     };
 
     const refreshStatus = async () => {
+      const tab = activeTab();
       try {
         const next = (await rpc().status({}, rpcOptions())) as LeakGuardStatusPayload;
         setStatus(next);
-        const tab = activeTab();
-        if (!servesFromGlobalStatus(tab)) {
-          await refreshTabStatus(tab);
-        }
       } catch {
-        // Ignore transient startup RPC errors.
+        // Ignore transient startup RPC errors for the global status.
+      }
+      // Refresh the project tab even if the global fetch blipped, so a transient
+      // global error can't leave a project tab stuck on its error banner.
+      if (!servesFromGlobalStatus(tab)) {
+        await refreshTabStatus(tab);
       }
     };
 
@@ -1192,45 +1305,48 @@ export default Plugin.define({
     const getProtectionState = (s: LeakGuardStatusPayload): {
       label: string;
       tone: BadgeTone;
-      pillTone: ComposerPillTone;
+      pillTone: ComposerPillTone | undefined;
       pillLabel: string;
       titlebarLabel: string;
     } => {
       const globalCfg = s.globalConfig ?? s.config;
+      // Hero badge (label/tone) stays state-based: it describes the actual protection
+      // posture (secret scan, audit findings), not only the selected preset.
+      let label: string;
+      let tone: BadgeTone;
       if (!(s.enabled || globalCfg.enabled)) {
-        return {
-          label: "Disabled",
-          tone: "danger",
-          pillTone: "danger",
-          pillLabel: "Leak Guard",
-          titlebarLabel: "Leak Guard off",
-        };
+        label = "Disabled";
+        tone = "danger";
+      } else if (s.config.preset === "audit-only") {
+        label = "Unprotected";
+        tone = "danger";
+      } else if (s.config.llmGuard.secretScan === "off" || s.config.preset === "balanced") {
+        label = "Partially protected";
+        tone = "caution";
+      } else if (s.audit.highCount > 0) {
+        label = "Action recommended";
+        tone = "caution";
+      } else {
+        label = "Protected";
+        tone = "safe";
       }
-      if (s.config.preset === "audit-only" || s.config.llmGuard.secretScan === "off") {
-        return {
-          label: "Partially protected",
-          tone: "caution",
-          pillTone: "warning",
-          pillLabel: "Leak Guard (partial)",
-          titlebarLabel: "Leak Guard warnings (partial)",
-        };
-      }
-      if (s.audit.highCount > 0) {
-        return {
-          label: "Action recommended",
-          tone: "caution",
-          pillTone: "warning",
-          pillLabel: `Leak Guard (${s.audit.highCount} audit)`,
-          titlebarLabel: `Leak Guard warnings (${s.audit.highCount})`,
-        };
-      }
-      return {
-        label: "Protected",
-        tone: "safe",
-        pillTone: "success",
-        pillLabel: "Leak Guard",
-        titlebarLabel: "Leak Guard active",
-      };
+      // Bubble/header icon color follows the ACTIVE preset across scopes: the project-merged
+      // config governs while the guard is on (s.enabled); when the project is off but global is
+      // on, global governs; gray (no tone) only when both scopes are off.
+      const toneCfg = s.globalConfig ?? s.config;
+      const guardOn = s.enabled || toneCfg.enabled;
+      const activeTone = guardOn ? resolvePresetTone(s.enabled ? s.config : toneCfg) : null;
+      const pillTone = activeTone ? toneToPillTone(activeTone) : undefined;
+      const pillLabel =
+        activeTone === "danger" ? "Leak Guard (audit only)"
+        : activeTone === "caution" ? "Leak Guard (partial)"
+        : "Leak Guard";
+      const titlebarLabel =
+        activeTone === "safe" ? "Leak Guard active"
+        : activeTone === "caution" ? "Leak Guard warnings"
+        : activeTone === "danger" ? "Leak Guard (audit only)"
+        : "Leak Guard off";
+      return { label, tone, pillTone, pillLabel, titlebarLabel };
     };
 
     ctx.add(Style, TITLEBAR_PILL_CSS);
@@ -1258,7 +1374,7 @@ export default Plugin.define({
         {
           id: "security-check",
           title: "OpenCode security check",
-          description: "Audit and harden opencode.json settings in one click",
+          description: "Audit opencode.json for risky settings",
         },
         {
           id: "show-bubble",
@@ -1315,10 +1431,6 @@ export default Plugin.define({
           if (isProjectTab()) {
             if (isUnconfiguredProjectTab()) return { label: "Not configured", tone: "neutral" };
             if (!s().enabled) return { label: "Disabled", tone: "danger" };
-            const count = (s().projectOverrideKeys ?? []).length;
-            return count > 0
-              ? { label: `${count} overridden`, tone: "caution" }
-              : { label: "No overrides", tone: "neutral" };
           }
           return getProtectionState(s());
         };
@@ -1374,7 +1486,6 @@ export default Plugin.define({
           disabled: () => string[];
           search: () => string[];
           showSearch: () => boolean;
-          modified: boolean;
           onSetEnabled: (id: string, enabled: boolean) => void;
           onSetSearch: (id: string, search: boolean) => void;
         }) => {
@@ -1399,36 +1510,7 @@ export default Plugin.define({
               .sort((a, b) => a.id.localeCompare(b.id));
           };
           return (
-            <div
-              style={{
-                display: "flex",
-                "flex-direction": "column",
-                gap: "8px",
-                "padding-top": "10px",
-                "border-top": "1px solid var(--border-weak-base)",
-              }}
-            >
-              <div>
-                <div
-                  style={{
-                    display: "flex",
-                    "align-items": "center",
-                    gap: "6px",
-                    "font-size": "13px",
-                    "font-weight": 500,
-                    "flex-wrap": "wrap",
-                  }}
-                >
-                  <span>Agent tools</span>
-                  <Show when={p.modified}>
-                    <StatusBadge tone="caution" label="Modified from preset" />
-                  </Show>
-                </div>
-                <div style={{ "font-size": "12px", opacity: 0.72, "line-height": "1.4", "margin-top": "2px" }}>
-                  Turn tools on or off for the agent, and mark which ones count as web or code search so the setting
-                  above applies to them.
-                </div>
-              </div>
+            <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
               <div style={{ display: "flex", "align-items": "flex-end", gap: "8px", "flex-wrap": "wrap" }}>
                 <div style={{ flex: "1 1 180px", "min-width": "0" }}>
                   <ctx.ui.TextInput
@@ -1616,35 +1698,7 @@ export default Plugin.define({
           return (allPresets().find((p) => p.id === id) ?? allPresets()[0]!).config;
         };
 
-        const isConfigModifiedFromPreset = () => {
-          const c = cfg();
-          const p = selectedPresetConfig();
-          return (
-            c.websearch.mode !== p.websearch.mode ||
-            !sameStringList(c.websearch.blockedTools, p.websearch.blockedTools) ||
-            c.webfetch.mode !== p.webfetch.mode ||
-            c.webfetch.maxRedirects !== p.webfetch.maxRedirects ||
-            c.webfetch.blockPrivateIps !== p.webfetch.blockPrivateIps ||
-            !sameStringList(c.webfetch.allowedDomains, p.webfetch.allowedDomains) ||
-            !sameStringList(c.webfetch.deniedDomains, p.webfetch.deniedDomains) ||
-            c.references.mode !== p.references.mode ||
-            !sameStringList(c.references.allowedUrls, p.references.allowedUrls) ||
-            c.integrations.mode !== p.integrations.mode ||
-            !sameStringList(c.integrations.allowedIds, p.integrations.allowedIds) ||
-            !sameStringList(c.integrations.disabledIds, p.integrations.disabledIds) ||
-            !sameStringList(c.integrations.connectDisabledIds, p.integrations.connectDisabledIds) ||
-            !sameStringList(c.integrations.disabledConnectMethods, p.integrations.disabledConnectMethods) ||
-            c.skills.mode !== p.skills.mode ||
-            !sameStringList(c.skills.allowedIds, p.skills.allowedIds) ||
-            !sameStringList(c.agents.disabledTools, p.agents.disabledTools) ||
-            c.push.mode !== p.push.mode ||
-            c.llmGuard.secretScan !== p.llmGuard.secretScan ||
-            c.llmGuard.localOnly !== p.llmGuard.localOnly ||
-            !sameStringList(c.llmGuard.customPatterns, p.llmGuard.customPatterns) ||
-            !sameStringList(c.llmGuard.allowedProviders, p.llmGuard.allowedProviders) ||
-            !sameStringList(c.llmGuard.allowedBaseUrls, p.llmGuard.allowedBaseUrls)
-          );
-        };
+        const isConfigModifiedFromPreset = () => presetPolicyDiffer(cfg(), selectedPresetConfig());
 
         const activePresetLabel = () => {
           const id = cfg().preset;
@@ -1669,6 +1723,30 @@ export default Plugin.define({
               variant: "error",
               duration: 4000,
             });
+            return;
+          }
+          const identical = allPresets().find((p) => !presetPolicyDiffer(cfg(), p.config));
+          if (identical) {
+            ctx.toast.show({
+              title: "Leak Guard",
+              description: `This configuration matches the "${identical.name}" preset.`,
+              variant: "default",
+              duration: 8000,
+              actions: [
+                {
+                  label: `Switch to ${identical.name}`,
+                  run: () => {
+                    void runAction(`Apply ${identical.name}`, () =>
+                      rpc().applyPreset(
+                        { preset: identical.id as PresetId, scope: isProjectTab() ? "project" : "global" },
+                        targetRpcOptions(),
+                      ),
+                    );
+                  },
+                },
+              ],
+            });
+            setSavePresetOpen(false);
             return;
           }
           const ok = await runAction(`Save preset ${name}`, () =>
@@ -1847,7 +1925,7 @@ export default Plugin.define({
 
             {/* Settings & Info tab: display settings, suite, links */}
             <Show when={isInfoTab()}>
-              {/* 6. Display & Controls (identical across all 3 plugins) */}
+              {/* 8. Display & Controls (identical across all 3 plugins) */}
                 <SettingsCard>
                 <CardHeader
                   ui={ctx.ui}
@@ -1921,7 +1999,7 @@ export default Plugin.define({
                 </SettingRow>
               </SettingsCard>
 
-              {/* 7. OpenCode Security Suite (identical across all 3 plugins) */}
+              {/* 9. OpenCode Security Suite (identical across all 3 plugins) */}
               <Show when={companions().length > 0}>
                 <SettingsCard
                   border={
@@ -2113,7 +2191,7 @@ export default Plugin.define({
                 </SettingsCard>
               </Show>
 
-              {/* 8. Links */}
+              {/* 10. Links */}
               <ctx.ui.SettingsSection title="Links">
                 <For each={LEAK_GUARD_LINKS}>
                   {(link) => (
@@ -2268,16 +2346,6 @@ export default Plugin.define({
                             projects().find((p) => p.directory === activeTab())?.name,
                           )}
                         </span>
-                        <StatusBadge
-                          tone={(s().projectOverrideKeys ?? []).length > 0 ? "caution" : "neutral"}
-                          label={
-                            isUnconfiguredProjectTab()
-                              ? "Not configured"
-                              : (s().projectOverrideKeys ?? []).length > 0
-                                ? `${s().projectOverrideKeys!.length} overridden`
-                                : "Inheriting global"
-                          }
-                        />
                       </div>
                       <div
                         style={{
@@ -2429,7 +2497,7 @@ export default Plugin.define({
                         ? preset.description
                         : (PRESET_COPY[preset.id as "lockdown" | "balanced" | "audit-only"] ?? preset.description);
                       const isActive = () => cfg().preset === preset.id;
-                      const presetTone = preset.id === "audit-only" ? "caution" : "safe";
+                      const presetTone = presetProtectionTone(preset);
                       const presetPalette = PALETTE[presetTone];
                       return (
                         <div
@@ -2526,8 +2594,12 @@ export default Plugin.define({
                 icon="sliders"
                 title="Data Leak Rules"
                 description="Choose how OpenCode handles web searches, web links, external services, and notifications."
+                onTitleClick={() => setRulesExpanded((prev) => !prev)}
+                titleExpanded={rulesExpanded()}
               />
 
+              <Show when={rulesExpanded()}>
+                <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
               <SettingRow
                 ui={ctx.ui}
                 title="Web & code search"
@@ -2547,39 +2619,6 @@ export default Plugin.define({
                   onChange={(v) => updateField((d) => { d.websearch.mode = v; }, "Update websearch mode")}
                 />
               </SettingRow>
-
-              <ToolAccessList
-                tools={toolOptions}
-                disabled={() => cfg().agents.disabledTools}
-                search={() => cfg().websearch.blockedTools}
-                showSearch={() => cfg().websearch.mode !== "allow"}
-                modified={
-                  !sameStringList(cfg().websearch.blockedTools, selectedPresetConfig().websearch.blockedTools) ||
-                  !sameStringList(cfg().agents.disabledTools, selectedPresetConfig().agents.disabledTools)
-                }
-                onSetEnabled={(id, enabled) =>
-                  updateField(
-                    (d) => {
-                      const tools = new Set(d.agents.disabledTools);
-                      if (enabled) tools.delete(id);
-                      else tools.add(id);
-                      d.agents.disabledTools = [...tools];
-                    },
-                    "Update agent tool access",
-                  )
-                }
-                onSetSearch={(id, search) =>
-                  updateField(
-                    (d) => {
-                      const tools = new Set(d.websearch.blockedTools);
-                      if (search) tools.add(id);
-                      else tools.delete(id);
-                      d.websearch.blockedTools = [...tools];
-                    },
-                    "Update search tools",
-                  )
-                }
-              />
 
               <SettingRow
                 ui={ctx.ui}
@@ -2927,95 +2966,6 @@ export default Plugin.define({
                 </div>
               </Show>
 
-              <div
-                style={{
-                  padding: "12px",
-                  "border-radius": "8px",
-                  border: "1px solid var(--border-weak-base)",
-                  background: "var(--surface-base)",
-                  display: "flex",
-                  "flex-direction": "column",
-                  gap: "10px",
-                }}
-              >
-                <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
-                  <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
-                    <ctx.ui.Button
-                      variant="ghost"
-                      size="small"
-                      icon={connectMethodsOpen() ? "chevron-down" : "chevron-right"}
-                      onClick={() => setConnectMethodsOpen((prev) => !prev)}
-                    >
-                      Connection methods
-                    </ctx.ui.Button>
-                    <Show
-                      when={
-                        !sameStringList(
-                          cfg().integrations.disabledConnectMethods,
-                          selectedPresetConfig().integrations.disabledConnectMethods,
-                        )
-                      }
-                    >
-                      <StatusBadge tone="caution" label="Modified from preset" />
-                    </Show>
-                  </div>
-                </div>
-
-                <Show when={connectMethodsOpen()}>
-                  <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-                    <div style={{ "font-size": "11.5px", color: "var(--text-weak)", "line-height": "1.4" }}>
-                      Control which authentication and connection methods OpenCode integrations can offer.
-                    </div>
-                    <For each={CONNECT_METHOD_META}>
-                    {(method) => {
-                      const enabledHere = () =>
-                        !cfg().integrations.disabledConnectMethods.includes(method.type);
-                      const methodDisabled = () => busy();
-
-                      return (
-                        <div
-                          style={{
-                            display: "flex",
-                            "align-items": "center",
-                            "justify-content": "space-between",
-                            gap: "12px",
-                            "padding-top": "8px",
-                            "border-top": "1px solid var(--border-weak-base)",
-                          }}
-                        >
-                          <div style={{ display: "flex", "flex-direction": "column", gap: "2px", "min-width": 0 }}>
-                            <div style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
-                              {method.title}
-                            </div>
-                            <div style={{ "font-size": "11px", color: "var(--text-weak)" }}>
-                              {method.description}
-                            </div>
-                          </div>
-                          <ctx.ui.Switch
-                            label={`Allow connect method ${method.title}`}
-                            hideLabel
-                            checked={enabledHere()}
-                            disabled={methodDisabled()}
-                            onChange={(checked) => {
-                              void updateField((d) => {
-                                d.integrations.disabledConnectMethods =
-                                  d.integrations.disabledConnectMethods.filter(
-                                    (entry) => entry !== method.type,
-                                  );
-                                if (!checked) {
-                                  d.integrations.disabledConnectMethods.push(method.type);
-                                }
-                              }, `${checked ? "Allow" : "Block"} ${method.title}`);
-                            }}
-                          />
-                        </div>
-                      );
-                    }}
-                    </For>
-                  </div>
-                </Show>
-              </div>
-
               <SettingRow
                 ui={ctx.ui}
                 title="Push notifications"
@@ -3035,9 +2985,133 @@ export default Plugin.define({
                   onChange={(v) => updateField((d) => { d.push.mode = v; }, "Update push mode")}
                 />
               </SettingRow>
+                </div>
+              </Show>
             </SettingsCard>
 
-            {/* 3. AI Privacy & Secret Scanning */}
+            {/* 3. Agent tools */}
+            <SettingsCard id="agent-tools">
+              <CardHeader
+                ui={ctx.ui}
+                icon="terminal"
+                title="Agent tools"
+                description="Turn tools on or off for the agent, and mark which ones count as web or code search so the Web & code search rule applies to them."
+                badge={
+                  !sameStringList(cfg().websearch.blockedTools, selectedPresetConfig().websearch.blockedTools) ||
+                  !sameStringList(cfg().agents.disabledTools, selectedPresetConfig().agents.disabledTools)
+                    ? { tone: "caution", label: "Modified from preset" }
+                    : undefined
+                }
+                onTitleClick={() => setToolsExpanded((prev) => !prev)}
+                titleExpanded={toolsExpanded()}
+              />
+              <Show when={toolsExpanded()}>
+                <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
+                  <ToolAccessList
+                    tools={toolOptions}
+                    disabled={() => cfg().agents.disabledTools}
+                    search={() => cfg().websearch.blockedTools}
+                    showSearch={() => cfg().websearch.mode !== "allow"}
+                    onSetEnabled={(id, enabled) =>
+                      updateField(
+                        (d) => {
+                          const tools = new Set(d.agents.disabledTools);
+                          if (enabled) tools.delete(id);
+                          else tools.add(id);
+                          d.agents.disabledTools = [...tools];
+                        },
+                        "Update agent tool access",
+                      )
+                    }
+                    onSetSearch={(id, search) =>
+                      updateField(
+                        (d) => {
+                          const tools = new Set(d.websearch.blockedTools);
+                          if (search) tools.add(id);
+                          else tools.delete(id);
+                          d.websearch.blockedTools = [...tools];
+                        },
+                        "Update search tools",
+                      )
+                    }
+                  />
+                </div>
+              </Show>
+            </SettingsCard>
+
+            {/* 4. Connection methods */}
+            <SettingsCard id="connection-methods">
+              <CardHeader
+                ui={ctx.ui}
+                icon="key"
+                title="Connection methods"
+                description="Control which authentication and connection methods OpenCode integrations can offer."
+                badge={
+                  !sameStringList(
+                    cfg().integrations.disabledConnectMethods,
+                    selectedPresetConfig().integrations.disabledConnectMethods,
+                  )
+                    ? { tone: "caution", label: "Modified from preset" }
+                    : undefined
+                }
+                onTitleClick={() => setConnectMethodsOpen((prev) => !prev)}
+                titleExpanded={connectMethodsOpen()}
+              />
+              <Show when={connectMethodsOpen()}>
+                <div style={{ "padding-top": "8px" }}>
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+                    <For each={CONNECT_METHOD_META}>
+                      {(method) => {
+                        const enabledHere = () =>
+                          !cfg().integrations.disabledConnectMethods.includes(method.type);
+                        const methodDisabled = () => busy();
+
+                        return (
+                          <div
+                            style={{
+                              display: "flex",
+                              "align-items": "center",
+                              "justify-content": "space-between",
+                              gap: "12px",
+                              "padding-top": "8px",
+                              "border-top": "1px solid var(--border-weak-base)",
+                            }}
+                          >
+                            <div style={{ display: "flex", "flex-direction": "column", gap: "2px", "min-width": 0 }}>
+                              <div style={{ "font-size": "12px", "font-weight": 500, color: "var(--text-strong)" }}>
+                                {method.title}
+                              </div>
+                              <div style={{ "font-size": "11px", color: "var(--text-weak)" }}>
+                                {method.description}
+                              </div>
+                            </div>
+                            <ctx.ui.Switch
+                              label={`Allow connect method ${method.title}`}
+                              hideLabel
+                              checked={enabledHere()}
+                              disabled={methodDisabled()}
+                              onChange={(checked) => {
+                                void updateField((d) => {
+                                  d.integrations.disabledConnectMethods =
+                                    d.integrations.disabledConnectMethods.filter(
+                                      (entry) => entry !== method.type,
+                                    );
+                                  if (!checked) {
+                                    d.integrations.disabledConnectMethods.push(method.type);
+                                  }
+                                }, `${checked ? "Allow" : "Block"} ${method.title}`);
+                              }}
+                            />
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+            </SettingsCard>
+
+            {/* 5. AI Privacy & Secret Scanning */}
             <SettingsCard id="ai-privacy">
               <CardHeader
                 ui={ctx.ui}
@@ -3045,8 +3119,12 @@ export default Plugin.define({
                 title="AI Privacy & Secret Scanning"
                 badge={{ ...secretScanStatus(), dot: true }}
                 description="Protects API keys, passwords, and private tokens before anything is sent to an AI model."
+                onTitleClick={() => setAiPrivacyExpanded((prev) => !prev)}
+                titleExpanded={aiPrivacyExpanded()}
               />
 
+              <Show when={aiPrivacyExpanded()}>
+                <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
               <SettingRow
                 ui={ctx.ui}
                 title="Scan outgoing prompts for secrets"
@@ -3304,42 +3382,20 @@ export default Plugin.define({
                   </div>
                 </Show>
               </div>
+                </div>
+              </Show>
             </SettingsCard>
 
-            {/* 4. OpenCode Security Check (Hardening Audit) */}
+            {/* 6. OpenCode Security Check (Hardening Audit) */}
               <SettingsCard id="security-check">
               <CardHeader
                 ui={ctx.ui}
                 icon="checklist"
                 title="OpenCode Security Check"
                 badge={{ ...auditStatus(), dot: true }}
-                description="Checks opencode.json for risky settings and applies safe defaults in one click (a backup is saved automatically)."
-                actions={
-                  <>
-                    <ctx.ui.Tooltip value="Update opencode.json with recommended secure defaults (creates a .bak backup first)">
-                      <ctx.ui.Button
-                        variant={audit().highCount + audit().mediumCount > 0 ? "contrast" : "neutral"}
-                        size="small"
-                        disabled={busy()}
-                        onClick={() =>
-                          void runAction("Harden opencode.json", () =>
-                            rpc().applyHardening({}, targetRpcOptions()),
-                          )
-                        }
-                      >
-                        Apply Hardened Config
-                      </ctx.ui.Button>
-                    </ctx.ui.Tooltip>
-                    <ctx.ui.Button
-                      variant="neutral"
-                      size="small"
-                      icon={auditExpanded() ? "chevron-down" : "chevron-right"}
-                      onClick={() => setAuditExpanded((v) => !v)}
-                    >
-                      {auditExpanded() ? "Hide details" : `Details (${audit().findings.length})`}
-                    </ctx.ui.Button>
-                  </>
-                }
+                description="Checks opencode.json for risky settings and shows findings to review."
+                onTitleClick={() => setAuditExpanded((v) => !v)}
+                titleExpanded={auditExpanded()}
               />
 
               <Show when={auditExpanded()}>
@@ -3458,50 +3514,16 @@ export default Plugin.define({
               </Show>
             </SettingsCard>
 
-            {/* 5. Activity Log (consistent collapsible card across all 3 plugins) */}
+            {/* 7. Activity Log (consistent collapsible card across all 3 plugins) */}
             <SettingsCard>
-              <div
-                style={{
-                  display: "flex",
-                  "justify-content": "space-between",
-                  "align-items": "center",
-                  gap: "12px",
-                  "flex-wrap": "wrap",
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => setLogsExpanded((v) => !v)}
-                  style={{
-                    display: "flex",
-                    "align-items": "center",
-                    gap: "8px",
-                    background: "transparent",
-                    border: "none",
-                    padding: 0,
-                    color: "inherit",
-                    cursor: "pointer",
-                    "text-align": "left",
-                  }}
-                >
-                  <span style={{ "font-size": "12px", opacity: 0.7 }}>{logsExpanded() ? "▾" : "▸"}</span>
-                  <Show when={ctx.ui.Icon}>
-                    <span style={{ display: "inline-flex", opacity: 0.85 }}>
-                      <ctx.ui.Icon name="console" size="normal" />
-                    </span>
-                  </Show>
-                  <span style={{ "font-weight": 600, "font-size": "14px" }}>Activity Log</span>
-                  <StatusBadge tone="neutral" label={`${logs()?.entries.length ?? 0} events`} />
-                </button>
-                <ctx.ui.Button
-                  variant="neutral"
-                  size="small"
-                  icon={logsExpanded() ? "chevron-down" : "chevron-right"}
-                  onClick={() => setLogsExpanded((v) => !v)}
-                >
-                  {logsExpanded() ? "Hide log" : "View log"}
-                </ctx.ui.Button>
-              </div>
+              <CardHeader
+                ui={ctx.ui}
+                icon="console"
+                title="Activity Log"
+                badge={{ tone: "neutral", label: `${logs()?.entries.length ?? 0} events` }}
+                onTitleClick={() => setLogsExpanded((v) => !v)}
+                titleExpanded={logsExpanded()}
+              />
 
               <Show when={logsExpanded()}>
                 <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
@@ -3618,6 +3640,12 @@ export default Plugin.define({
 
         const missingCompanions = (s.companions ?? []).filter((c) => !c.installed);
         const globalCfg = s.globalConfig ?? s.config;
+        const presetLabel = (cfg: LeakGuardConfig) =>
+          getPresetById(cfg.preset ?? "balanced", cfg.customPresets ?? [])?.name ?? cfg.preset ?? "balanced";
+        const changeDetail = (cfg: LeakGuardConfig) => {
+          const changed = countPresetDeviations(cfg);
+          return changed === 0 ? "matches preset" : `${changed} changed`;
+        };
         const hasGlobalAuditWarning = s.audit.findings.some(
           (f) => f.scope === "global" && (f.severity === "high" || f.severity === "medium"),
         );
@@ -3649,25 +3677,21 @@ export default Plugin.define({
                 },
               ]
             : []),
+          // Show the effective project preset whenever project scope is active, even
+          // when the selection matches global or only `enabled` was toggled (no overrides).
+          ...(currentProjectDir() && globalCfg.loadProjectConfig
+            ? [
+                {
+                  id: "project-preset",
+                  label: `Project: ${presetLabel(s.config)}`,
+                  detail: changeDetail(s.config),
+                },
+              ]
+            : []),
           {
-            id: "websearch",
-            label: `WebSearch: ${s.config.websearch.mode}`,
-            tone: s.config.websearch.mode === "allow" ? "warning" : "success",
-          },
-          {
-            id: "webfetch",
-            label: `WebFetch: ${s.config.webfetch.mode}`,
-            tone: s.config.webfetch.mode === "allow" ? "warning" : "success",
-          },
-          {
-            id: "llm-scan",
-            label: `LLM Secret Scan: ${s.config.llmGuard.secretScan}`,
-            tone: s.config.llmGuard.secretScan === "off" ? "warning" : "success",
-          },
-          {
-            id: "audit",
-            label: `opencode.json: ${s.audit.highCount} high, ${s.audit.mediumCount} medium`,
-            tone: s.audit.highCount > 0 ? "warning" : "success",
+            id: "global-preset",
+            label: `Global: ${presetLabel(globalCfg)}`,
+            detail: changeDetail(globalCfg),
           },
           // shortcut: pill rows have no native separator; this dash row stands in
           {
@@ -3682,7 +3706,7 @@ export default Plugin.define({
                     ? "Turn off Leak Guard for this project"
                     : "Enable Leak Guard for this project",
                   icon: "shield" as const,
-                  tone: s.projectEnabled === true ? ("success" as const) : ("danger" as const),
+                  tone: s.projectEnabled === true ? toneToPillTone(resolvePresetTone(s.config)) : undefined,
                   detail: s.projectEnabled === true ? "On" : "Off",
                   run: () => void setScopeEnabled("project", s.projectEnabled !== true),
                 },
@@ -3692,7 +3716,7 @@ export default Plugin.define({
             id: "toggle-global",
             label: globalCfg.enabled ? "Turn off Leak Guard globally" : "Enable Leak Guard globally",
             icon: "shield" as const,
-            tone: globalCfg.enabled ? ("success" as const) : ("danger" as const),
+            tone: globalCfg.enabled ? toneToPillTone(resolvePresetTone(globalCfg)) : undefined,
             detail: globalCfg.enabled ? "On" : "Off",
             run: () => void setScopeEnabled("global", !globalCfg.enabled),
           },
@@ -3707,11 +3731,7 @@ export default Plugin.define({
                   id: "project-settings",
                   label: "Project settings...",
                   icon: "folder" as const,
-                  ...(projectWarningReason
-                    ? { detail: projectWarningReason }
-                    : hasProjectOverrides()
-                      ? { detail: "Overridden" }
-                      : {}),
+                  ...(projectWarningReason ? { detail: projectWarningReason } : {}),
                   run: () => openSettingsScope(currentProjectDir()!),
                 },
                 {

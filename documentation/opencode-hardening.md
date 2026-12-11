@@ -16,7 +16,7 @@ In addition, the audit surfaces informational/medium findings when `opencode.jso
 
 ## Hardened `opencode.json` Example
 
-Clicking **Apply Hardened Config** in **Settings → Leak Guard** (or running `/leak-lockdown` or **Leak Guard: Harden opencode.json** in TUI) writes these keys atomically while preserving your existing `model`, `providers`, `plugins`, and other settings:
+Running `/leak-lockdown` or **Leak Guard: Harden opencode.json** (slash command, or in the TUI) writes these keys atomically while preserving your existing `model`, `providers`, `plugins`, and other settings:
 
 ```jsonc
 {

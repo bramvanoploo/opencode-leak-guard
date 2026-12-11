@@ -9,7 +9,7 @@ Egress and data-leak prevention plugin for [OpenCode](https://opencode.ai/) Desk
 - **Remote Git `references`, `integrations`, & `skills` filtering**: strips remote Git references, unapproved integrations, and unapproved skills at boot/reload.
 - **Push notification suppression / scrubbing**: blocks or redacts secrets from outbound `experimental.push` phone notifications.
 - **Outbound LLM payload guard**: scans `session` HTTP requests, outbound WebSocket frames, and AI SDK language model calls for secrets (AWS keys, GitHub tokens, OpenAI/Anthropic keys, PEM private keys, JWTs, `.env` secrets, and custom regexes) with `block` or `redact` modes, and optionally enforces `localOnly` / `allowedBaseUrls` / `allowedProviders`.
-- **`opencode.json` Hardening Audit & One-Click Fix**: audits `~/.config/opencode/opencode.json` (and project `opencode.json`) for unsafe defaults (`websearch`, `share`, `update`, `automations`, `policies`, plus custom `lsp`, `formatter`, `enterprise.url`, remote `mcp.servers`, external `references`, and unvetted `plugins`) and applies hardened settings from the Desktop UI or TUI.
+- **`opencode.json` Hardening Audit & Fix**: audits `~/.config/opencode/opencode.json` (and project `opencode.json`) for unsafe defaults (`websearch`, `share`, `update`, `automations`, `policies`, plus custom `lsp`, `formatter`, `enterprise.url`, remote `mcp.servers`, external `references`, and unvetted `plugins`) and applies hardened settings from a slash command or the TUI.
 - **Activity Log**: records blocked, redacted, and allowed events with secret redaction to a bounded, rotating JSONL log (`~/.config/opencode/leak-guard-audit.jsonl`).
 
 ## Companion Plugins
@@ -73,7 +73,7 @@ Then add `/path/to/opencode-leak-guard` to `"plugins"` in `~/.config/opencode/op
 ## Documentation
 
 - [Configuration & Presets](./documentation/configuration.md) — `leak-guard.json`, JSONC support, built-in presets (`balanced`, `lockdown`, `audit-only`), and project overrides.
-- [`opencode.json` Hardening & Audit](./documentation/opencode-hardening.md) — static OpenCode settings (`websearch`, `share`, `update`, `automations`, `policies`) and one-click hardening.
+- [`opencode.json` Hardening & Audit](./documentation/opencode-hardening.md) — static OpenCode settings (`websearch`, `share`, `update`, `automations`, `policies`) and hardening.
 - [Desktop UI & TUI Commands](./documentation/desktop-and-tui.md) — **Settings → Leak Guard**, composer pill, titlebar status button, slash commands (`/leak-audit`, `/leak-lockdown`, `/leak-log`), and TUI Command Palette actions.
 - [Security Model & Limits](./documentation/security.md) — what the plugin covers, secret-scanning rules, and OS-level boundaries it cannot cross.
 

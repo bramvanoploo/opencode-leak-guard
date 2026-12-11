@@ -121,7 +121,7 @@ export const LOCAL_SERVICE_INTEGRATIONS = [
 export const PRESETS: readonly PresetDefinition[] = [
   {
     id: "balanced",
-    name: "Balanced (Recommended)",
+    name: "Balanced",
     description:
       "Blocks websearch, remote references, integrations, and push notifications; guards webfetch redirects; blocks secrets in LLM requests.",
     config: {
@@ -404,6 +404,37 @@ export function applyPresetToConfig(
     loadProjectConfig: current.loadProjectConfig,
     ...(current.customPresets ? { customPresets: cloneConfig(current).customPresets } : {}),
   };
+}
+
+function countOptionDeviations(value: unknown, baseline: unknown): number {
+  if (isRecord(baseline)) {
+    const nested = isRecord(value) ? value : {};
+    let count = 0;
+    for (const [key, baseValue] of Object.entries(baseline)) {
+      count += countOptionDeviations(nested[key], baseValue);
+    }
+    return count;
+  }
+  if (Array.isArray(baseline)) {
+    return Array.isArray(value) && JSON.stringify(value) === JSON.stringify(baseline) ? 0 : 1;
+  }
+  return value === baseline ? 0 : 1;
+}
+
+// How far this config's policy departs from its named preset, for the bubble's
+// "N changed" readout. The `preset` and `enabled` keys never count — the enable
+// toggle is not a preset deviation. Arrays count once.
+export function countPresetDeviations(cfg: LeakGuardConfig): number {
+  const preset = getPresetById(cfg.preset ?? "balanced", cfg.customPresets ?? []);
+  if (!preset) return 0;
+  const body = toPresetConfigBody(cfg) as Record<string, unknown>;
+  const baseline = preset.config as Record<string, unknown>;
+  let count = 0;
+  for (const [key, baseValue] of Object.entries(baseline)) {
+    if (key === "preset" || key === "enabled") continue;
+    count += countOptionDeviations(body[key], baseValue);
+  }
+  return count;
 }
 
 export function getConfigPaths(cwd: string, env: NodeJS.ProcessEnv = process.env): ConfigPaths {
@@ -838,7 +869,7 @@ export function getLeakGuardProjectOverrideKeys(
     const globalNorm = normalizeConfig(globalConfig);
     const merged = mergeProjectConfigSafely(globalNorm, raw);
     const keys: string[] = [];
-    if (merged.enabled !== globalNorm.enabled) keys.push("enabled");
+    // enabled is a legitimate per-project choice but is deliberately not counted as an override.
     if (merged.preset !== globalNorm.preset) keys.push("preset");
     for (const [section, secOut] of Object.entries(effectiveProjectOverrides(globalNorm, merged))) {
       for (const key of Object.keys(secOut)) keys.push(`${section}.${key}`);
@@ -868,6 +899,7 @@ export function saveProjectLeakGuardOverrides(
   nextConfig: LeakGuardConfig,
   globalConfig: LeakGuardConfig,
   warnings: string[] = [],
+  forceEnabled = false,
 ): boolean {
   const globalNorm = normalizeConfig(globalConfig);
   // Full override: the project's config wins outright. Record every key that
@@ -875,8 +907,10 @@ export function saveProjectLeakGuardOverrides(
   const out: Record<string, unknown> = effectiveProjectOverrides(globalNorm, nextConfig);
 
   // The master enabled flag and the active preset are top-level per-project
-  // choices: record them whenever they differ from the global ones.
-  if (nextConfig.enabled !== globalNorm.enabled) out.enabled = nextConfig.enabled;
+  // choices: record them whenever they differ from the global ones. An explicit
+  // per-project toggle (forceEnabled) records its choice even when it matches
+  // global, so enabling the project while global is on is a real, persistent one.
+  if (forceEnabled || nextConfig.enabled !== globalNorm.enabled) out.enabled = nextConfig.enabled;
   if (nextConfig.preset !== globalNorm.preset) out.preset = nextConfig.preset;
 
   const content = `${JSON.stringify(out, null, 2)}\n`;

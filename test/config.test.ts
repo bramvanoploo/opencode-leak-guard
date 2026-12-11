@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   applyPresetToConfig,
   cloneConfig,
+  countPresetDeviations,
   createDefaultConfig,
   getLeakGuardProjectOverrideKeys,
   loadGlobalOnlyLeakGuardConfig,
@@ -19,6 +20,33 @@ import {
   saveProjectLeakGuardOverrides,
   writePrivateFileAtomic,
 } from "../src/config.js";
+
+test("countPresetDeviations counts options changed from the named preset", () => {
+  // A default config matches the balanced preset exactly.
+  assert.equal(countPresetDeviations(createDefaultConfig()), 0);
+
+  // Changing one scalar option counts once.
+  const oneChange = cloneConfig(createDefaultConfig());
+  oneChange.websearch.mode = "allow";
+  assert.equal(countPresetDeviations(oneChange), 1);
+
+  // The enable toggle is not a preset deviation — only policy settings count.
+  const disabled = cloneConfig(createDefaultConfig());
+  disabled.enabled = false;
+  assert.equal(countPresetDeviations(disabled), 0);
+
+  // A changed array counts once, not once per element.
+  const arrayChange = cloneConfig(createDefaultConfig());
+  arrayChange.webfetch.deniedDomains = ["example.com"];
+  assert.equal(countPresetDeviations(arrayChange), 1);
+
+  // Several changes add up.
+  const many = cloneConfig(createDefaultConfig());
+  many.websearch.mode = "allow";
+  many.webfetch.mode = "allow";
+  many.llmGuard.secretScan = "off";
+  assert.equal(countPresetDeviations(many), 3);
+});
 
 test("parseJsonc strips line comments, block comments, and trailing commas", () => {
   const raw = `{
@@ -282,6 +310,29 @@ test("saveProjectLeakGuardOverrides ignores global-only display keys but records
   }
 });
 
+test("saveProjectLeakGuardOverrides forceEnabled records a matching enabled choice", () => {
+  const root = mkdtempSync(join(tmpdir(), "lg-proj-force-"));
+  try {
+    const globalCfg = createDefaultConfig();
+    globalCfg.enabled = true;
+    const projectPath = join(root, "leak-guard.json");
+
+    // Without force: an enabled value matching global is not recorded, so there is
+    // no delta and no file is written.
+    const next = cloneConfig(globalCfg);
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg), false);
+    assert.equal(existsSync(projectPath), false);
+
+    // With force: an explicit per-project toggle records its choice even when it
+    // matches global, so enabling the project while global is on persists.
+    assert.equal(saveProjectLeakGuardOverrides(projectPath, next, globalCfg, [], true), true);
+    const written = JSON.parse(readFileSync(projectPath, "utf8")) as { enabled?: boolean };
+    assert.equal(written.enabled, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("resetProjectLeakGuardOverrides clears the whole project file", () => {
   const root = mkdtempSync(join(tmpdir(), "lg-proj-reset-"));
   try {
@@ -346,9 +397,9 @@ test("project config can choose its own enabled flag", () => {
     const globalCfg = createDefaultConfig(); // enabled: true
     const projectPath = join(root, "leak-guard.json");
 
-    // Project turns itself off while global stays on: recorded as an override.
+    // Project turns itself off while global stays on: effective, but not counted as an override.
     writeFileSync(projectPath, JSON.stringify({ enabled: false }));
-    assert.deepEqual(getLeakGuardProjectOverrideKeys(projectPath, globalCfg), ["enabled"]);
+    assert.deepEqual(getLeakGuardProjectOverrideKeys(projectPath, globalCfg), []);
 
     // The save delta writes the flag; turning the project back on clears it.
     const offDraft = cloneConfig(globalCfg);

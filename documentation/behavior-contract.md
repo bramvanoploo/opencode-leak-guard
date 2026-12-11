@@ -17,6 +17,10 @@ Source of truth for what `opencode-leak-guard` **deliberately** does. Run any au
 6. **`showBubble`, `showHeaderButton`, `loadProjectConfig` are global-only.** They are deliberately NOT per-project; their `disabled` state on a project tab is correct, not a bug.
 7. **No `experimental.tool.auto` / `experimental.permission.save`.** OpenCode manages auto-approval itself; adding these is a regression (see `AGENTS.md`).
 8. **Defaults.** `createDefaultConfig()` equals the `balanced` preset. `maxRedirects` is validated to `0–20`.
+9. **`localOnly` does not cut off configured inference servers.** Servers auto-discovered from `opencode.json` / `opencode.jsonc` (global + project) stay reachable even with `llmGuard.localOnly` on or the Lockdown preset — `isLlmEndpointAllowed` in `src/hooks.ts` allows any URL in the discovered `baseUrls` regardless of `localOnly`. A configured LAN/NAS server is never gated out. Enforcing "localOnly = localhost only" would break the user's own servers. Do not "fix."
+10. **Inference discovery merges configs; `leak-guard.json` arrays replace.** `loadConfiguredInferenceServers` unions provider IDs and base URLs across global + project `opencode.json`. This is deliberately NOT the wholesale-replace semantics of `leak-guard.json` arrays (item 3). The two are intentionally different — do not "unify" them.
+11. **Inference URL leniency is intentional.** `normalizeInferenceBaseUrl` accepts bare `host:port` / `[ipv6]:port` (auto-`http://`) and only http/https/ws/wss. A provider counts as a "configured server" only if it has an explicit base URL, is a local service, or is not a known cloud provider — plain cloud providers (Anthropic, OpenAI, …) with no custom URL are skipped. Do not tighten either.
+12. **`gui.tsx` tab buttons and list separators are intentional shortcuts.** Project tabs use a raw `<button>` and pill lists use dash rows because `ctx.ui` primitives lack the needed tab/separator semantics (marked `shortcut:` in code). Don't convert them until `ctx.ui` grows those semantics.
 
 ## Scope boundary
 

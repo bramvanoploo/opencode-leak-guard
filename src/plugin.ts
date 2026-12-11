@@ -299,6 +299,7 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
       const persistConfig = async (
         next: LeakGuardConfig,
         scope: "global" | "project" = "global",
+        forceEnabled = false,
       ): Promise<{ wrote: boolean; warnings: string[]; disabled?: boolean }> => {
         let wrote = true;
         const warnings: string[] = [];
@@ -309,12 +310,16 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
             // so refuse instead of writing one and claiming success.
             return { wrote: false, warnings, disabled: true };
           }
-          wrote = saveProjectLeakGuardOverrides(loaded.paths.projectConfigPath, next, globalCfg, warnings);
+          wrote = saveProjectLeakGuardOverrides(loaded.paths.projectConfigPath, next, globalCfg, warnings, forceEnabled);
           loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
           currentConfig = loaded.config;
         } else {
           saveLeakGuardConfig(loaded.paths.globalConfigPath, next);
-          currentConfig = next;
+          // Re-merge, not just assign: `next` is global-only, and currentConfig must
+          // stay the project-merged effective config so action statuses (and the GUI
+          // pill colors derived from them) keep the project's overrides.
+          loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
+          currentConfig = loaded.config;
         }
         lastConfigStamp = configStamp();
         await reloadAll();
@@ -452,7 +457,9 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
             ? (applyPresetToConfig(base, "lockdown") ?? base)
             : base;
           next.enabled = enabled;
-          const result = await persistConfig(next, targetScope);
+          // Project scope: record the explicit toggle even when it matches global,
+          // so enabling the project while global is on is a real, persistent choice.
+          const result = await persistConfig(next, targetScope, targetScope === "project");
           if (result.disabled) {
             return {
               ok: false,
@@ -567,8 +574,6 @@ export function createLeakGuardPlugin(deps: LeakGuardPluginDeps = {}) {
             nextGlobal.preset = id;
           }
           await persistConfig(nextGlobal, "global");
-          loaded = loadLeakGuardConfig(defaultCwd, env, ctx.options);
-          currentConfig = loaded.config;
           return {
             ok: true,
             message: `Saved custom preset "${name}".`,
