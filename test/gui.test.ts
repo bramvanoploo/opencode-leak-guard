@@ -32,10 +32,10 @@ function collectText(node: unknown): string {
   return "";
 }
 
-/** Click the tab button (section sub-tab or any raw <button>) whose subtree contains `titleText`. */
-function clickSectionTitle(rawClicks: RawClick[], titleText: string) {
-  const entry = rawClicks.find((rc) => collectText(rc.el).includes(titleText));
-  assert.ok(entry, `expected a clickable section title containing "${titleText}"`);
+/** Click a scope tab, section sub-tab, or raw `<button>` whose subtree contains `labelText`. */
+function clickTabButton(rawClicks: RawClick[], labelText: string) {
+  const entry = rawClicks.find((rc) => collectText(rc.el).includes(labelText));
+  assert.ok(entry, `expected a clickable tab button containing "${labelText}"`);
   entry.handler();
 }
 
@@ -391,7 +391,7 @@ describe("gui bundle", () => {
       // AI Privacy is not the default sub-tab; open it to reach the local-only switch.
       // renderedUi is NOT cleared here: the later "Open leak-guard.json" assertion needs the
       // Display & Controls components captured by the info-tab render above.
-      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
+      clickTabButton(rawClicks, "AI Privacy & Secret Scanning");
       // Re-render without a target: the scope tab persists and the clicked sub-tab sticks.
       h.addedSettingsPages[0]!.render();
 
@@ -677,7 +677,7 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 15));
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       // Data Leak Rules is collapsed by default; expand it to reach the rule editors.
-      clickSectionTitle(rawClicks, "Data Leak Rules");
+      clickTabButton(rawClicks, "Data Leak Rules");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
 
@@ -736,7 +736,7 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 15));
       h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
       // AI Privacy is collapsed by default; expand it to reach the private-server editor.
-      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
+      clickTabButton(rawClicks, "AI Privacy & Secret Scanning");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
 
@@ -1067,7 +1067,7 @@ describe("gui bundle", () => {
       // Global tab: a saved field targets the session directory with scope "global".
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       // Data Leak Rules is collapsed by default; expand it once — the signal carries over to the project tab.
-      clickSectionTitle(rawClicks, "Data Leak Rules");
+      clickTabButton(rawClicks, "Data Leak Rules");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       const globalEditor = blockedEditor();
@@ -1127,7 +1127,7 @@ describe("gui bundle", () => {
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       // Sub-tabs show one section at a time; exercise each section's controls
       // before switching to the next.
-      clickSectionTitle(rawClicks, "Data Leak Rules");
+      clickTabButton(rawClicks, "Data Leak Rules");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
       assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Global tab");
@@ -1150,7 +1150,7 @@ describe("gui bundle", () => {
       assert.equal(h.statusPayload.config.webfetch.maxRedirects, 10, "valid redirect value is saved");
 
       // Sub-tabs: opening Agent tools closes Data Leak Rules.
-      clickSectionTitle(rawClicks, "Agent tools");
+      clickTabButton(rawClicks, "Agent tools");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
       const searchToggle = findSwitch("Use websearch for web or code search");
@@ -1216,7 +1216,7 @@ describe("gui bundle", () => {
       assert.ok(findSwitch("bash enabled"), "enabled switch renders on Project tab");
       // Sub-tabs: reopening Data Leak Rules closes Agent tools, so the redirect
       // editor gets its own render on the Project tab.
-      clickSectionTitle(rawClicks, "Data Leak Rules");
+      clickTabButton(rawClicks, "Data Leak Rules");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
       assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Project tab");
@@ -1251,7 +1251,7 @@ describe("gui bundle", () => {
       // Global tab: toggle context7 OFF -> adds to global disabledIds.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       // Provider integrations is not the default sub-tab; open it to reach the integration toggles.
-      clickSectionTitle(rawClicks, "Provider integrations");
+      clickTabButton(rawClicks, "Provider integrations");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
       const globalSwitch = h.renderedUi.find(
@@ -1279,7 +1279,7 @@ describe("gui bundle", () => {
         ),
         undefined,
       );
-      clickSectionTitle(rawClicks, "Connection methods");
+      clickTabButton(rawClicks, "Connection methods");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
       await new Promise((r) => setTimeout(r, 10));
@@ -1294,7 +1294,7 @@ describe("gui bundle", () => {
 
       // Sub-tabs: Connection methods closed Provider integrations; reopen it so the
       // per-project integration toggle below renders.
-      clickSectionTitle(rawClicks, "Provider integrations");
+      clickTabButton(rawClicks, "Provider integrations");
 
       // Switch to project tab: github (still allowed globally) can be toggled OFF per project.
       const pill = h.addedPills[0]!.show({}) as { rows: Array<{ id: string; run?: () => void }> };
@@ -1334,7 +1334,7 @@ describe("gui bundle", () => {
         undefined,
       );
 
-      clickSectionTitle(rawClicks, "MCP servers");
+      clickTabButton(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1364,7 +1364,7 @@ describe("gui bundle", () => {
 
       // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "MCP servers");
+      clickTabButton(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1397,7 +1397,7 @@ describe("gui bundle", () => {
 
       // Render once so the sub-tab buttons register, then open the MCP servers sub-tab.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "MCP servers");
+      clickTabButton(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1449,7 +1449,7 @@ describe("gui bundle", () => {
 
       // Render once so the sub-tab buttons register, then open the MCP servers sub-tab.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "MCP servers");
+      clickTabButton(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1532,7 +1532,7 @@ describe("gui bundle", () => {
       );
 
       // Switching sub-tabs shows the other section's card and hides this one.
-      clickSectionTitle(rawClicks, "MCP servers");
+      clickTabButton(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
       assert.ok(
@@ -1590,9 +1590,9 @@ describe("gui bundle", () => {
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
 
       // Click the failing project tab, then switch to the healthy project tab while retries are pending.
-      clickSectionTitle(rawClicks, "broken-proj");
+      clickTabButton(rawClicks, "broken-proj");
       await new Promise((r) => setTimeout(r, 60));
-      clickSectionTitle(rawClicks, "ok-proj");
+      clickTabButton(rawClicks, "ok-proj");
       await new Promise((r) => setTimeout(r, 30));
       const okTree = JSON.stringify(h.addedSettingsPages[0]!.render());
       assert.ok(okTree.includes("Enable Leak Guard"), "healthy project tab renders its hero");
@@ -1604,7 +1604,7 @@ describe("gui bundle", () => {
       assert.ok(!stillOkTree.includes("Loading this project"), "active project tab did not drop back to loading");
 
       // Stay on broken-proj through its retries: the real RPC error message renders in the banner.
-      clickSectionTitle(rawClicks, "broken-proj");
+      clickTabButton(rawClicks, "broken-proj");
       await new Promise((r) => setTimeout(r, 900));
       const errorTree = JSON.stringify(h.addedSettingsPages[0]!.render());
       assert.ok(errorTree.includes("Leak Guard status unavailable"), "unavailable banner renders after retries fail");
@@ -1642,7 +1642,7 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 10));
 
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "MCP servers");
+      clickTabButton(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1703,7 +1703,7 @@ describe("gui bundle", () => {
 
       // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "Provider integrations");
+      clickTabButton(rawClicks, "Provider integrations");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1738,7 +1738,7 @@ describe("gui bundle", () => {
 
       // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "Agent tools");
+      clickTabButton(rawClicks, "Agent tools");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1766,7 +1766,7 @@ describe("gui bundle", () => {
 
       // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "Connection methods");
+      clickTabButton(rawClicks, "Connection methods");
       h.renderedUi.length = 0;
       h.addedSettingsPages[0]!.render();
 
@@ -1820,7 +1820,7 @@ describe("gui bundle", () => {
 
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       // Data Leak Rules is collapsed by default; expand it so the modified-row badge renders.
-      clickSectionTitle(rawClicks, "Data Leak Rules");
+      clickTabButton(rawClicks, "Data Leak Rules");
       h.renderedUi.length = 0;
       const globalTree = JSON.stringify(
         h.addedSettingsPages[0]!.render({ target: "channel-policies" }),

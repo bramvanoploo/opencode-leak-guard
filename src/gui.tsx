@@ -1939,6 +1939,7 @@ export default Plugin.define({
             if (el.scrollLeft !== prev) e.preventDefault();
           }
         };
+        // shortcut: raw <button> for compact borderless prev/next chevron styling; move to ctx.ui.IconButton if it grows inline style/disabled opacity control.
         const TabStepButton = (btnProps: {
           label: string;
           icon: "chevron-left" | "chevron-right";
@@ -1986,32 +1987,32 @@ export default Plugin.define({
         );
         let tablistRef: HTMLDivElement | undefined;
         let subTablistRef: HTMLDivElement | undefined;
+        const stepTabInList = (
+          ids: readonly string[],
+          currentIdx: number,
+          delta: -1 | 1,
+          select: (id: string) => void,
+          listEl: HTMLDivElement | undefined,
+        ) => {
+          const nextIdx = currentIdx + delta;
+          if (nextIdx < 0 || nextIdx >= ids.length) return;
+          select(ids[nextIdx]);
+          const target = listEl?.querySelectorAll?.('[role="tab"]')?.[nextIdx] as HTMLElement | undefined;
+          target?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
+        };
         const tabIds = () => ["info", "global", ...visibleProjects().map((p) => p.directory)];
         const activeTabIndex = () => {
           const idx = tabIds().indexOf(activeTab());
           return idx >= 0 ? idx : 0;
         };
-        const stepTab = (delta: -1 | 1) => {
-          const ids = tabIds();
-          const nextIdx = activeTabIndex() + delta;
-          if (nextIdx < 0 || nextIdx >= ids.length) return;
-          selectTab(ids[nextIdx]);
-          const tabs = tablistRef?.querySelectorAll?.('[role="tab"]');
-          const target = tabs?.[nextIdx] as HTMLElement | undefined;
-          target?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
-        };
+        const stepTab = (delta: -1 | 1) =>
+          stepTabInList(tabIds(), activeTabIndex(), delta, selectTab, tablistRef);
         const activeSubTabIndex = () => {
           const idx = SECTION_TABS.findIndex((t) => t.id === activeSubTab());
           return idx >= 0 ? idx : 0;
         };
-        const stepSubTab = (delta: -1 | 1) => {
-          const nextIdx = activeSubTabIndex() + delta;
-          if (nextIdx < 0 || nextIdx >= SECTION_TABS.length) return;
-          setActiveSubTab(SECTION_TABS[nextIdx].id);
-          const tabs = subTablistRef?.querySelectorAll?.('[role="tab"]');
-          const target = tabs?.[nextIdx] as HTMLElement | undefined;
-          target?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
-        };
+        const stepSubTab = (delta: -1 | 1) =>
+          stepTabInList(SECTION_TABS.map((t) => t.id), activeSubTabIndex(), delta, setActiveSubTab, subTablistRef);
         // Scope tabs: Settings & Info + Global + per-project (single scrollable line
         // with prev/next buttons). Rendered above every card on all tabs, so a tab
         // that failed to load can still navigate away.
