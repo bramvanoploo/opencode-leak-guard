@@ -282,6 +282,20 @@ const ITEM_CARD_STYLE = {
   background: "var(--surface-base)",
 } as const;
 
+// Sub-tabs of the Global/project tabs: the former collapsible sections, one
+// card shown at a time under the hero. Ids double as SettingsCard ids so
+// settings-search targets land on the right sub-tab.
+const SECTION_TABS: Array<{ id: string; label: string }> = [
+  { id: "channel-policies", label: "Data Leak Rules" },
+  { id: "integrations", label: "Provider integrations" },
+  { id: "mcp-servers", label: "MCP servers" },
+  { id: "agent-tools", label: "Agent tools" },
+  { id: "connection-methods", label: "Connection methods" },
+  { id: "ai-privacy", label: "AI Privacy & Secret Scanning" },
+  { id: "security-check", label: "OpenCode Security Check" },
+  { id: "activity-log", label: "Activity Log" },
+];
+
 function SettingsCard(props: {
   id?: string;
   border?: string;
@@ -490,15 +504,9 @@ function CardHeader(props: {
   description?: string;
   badge?: { tone: BadgeTone; label: string; dot?: boolean };
   actions?: JSX.Element;
-  /** Collapsible sections: render the title block as a toggle button; titleExpanded drives the ▾/▸ glyph. */
-  onTitleClick?: () => void;
-  titleExpanded?: boolean;
 }) {
   const titleRow = (
     <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
-      <Show when={props.onTitleClick}>
-        <span style={{ "font-size": "12px", opacity: 0.7 }}>{props.titleExpanded ? "▾" : "▸"}</span>
-      </Show>
       <Show when={props.icon && props.ui.Icon}>
         <span style={{ display: "inline-flex", opacity: 0.85 }}>
           <props.ui.Icon name={props.icon!} size="normal" />
@@ -527,29 +535,10 @@ function CardHeader(props: {
         "flex-wrap": "wrap",
       }}
     >
-      {props.onTitleClick ? (
-        <button
-          type="button"
-          onClick={props.onTitleClick}
-          style={{
-            flex: "1 1 240px",
-            background: "transparent",
-            border: "none",
-            padding: 0,
-            color: "inherit",
-            cursor: "pointer",
-            "text-align": "left",
-          }}
-        >
-          {titleRow}
-          {descriptionRow}
-        </button>
-      ) : (
-        <div style={{ flex: "1 1 240px" }}>
-          {titleRow}
-          {descriptionRow}
-        </div>
-      )}
+      <div style={{ flex: "1 1 240px" }}>
+        {titleRow}
+        {descriptionRow}
+      </div>
       <Show when={props.actions !== undefined}>
         <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
           {props.actions}
@@ -1017,33 +1006,9 @@ export default Plugin.define({
     const [logQuery, setLogQuery] = createSignal("");
     const [auditSeverityFilter, setAuditSeverityFilter] = createSignal<"all" | "high" | "medium" | "info">("all");
     const [auditSearch, setAuditSearch] = createSignal("");
-    const [auditExpanded, setAuditExpanded] = createSignal(false);
-    const [logsExpanded, setLogsExpanded] = createSignal(false);
-    const [toolsExpanded, setToolsExpanded] = createSignal(false);
-    const [advancedOpen, setAdvancedOpen] = createSignal(false);
-    const [connectMethodsOpen, setConnectMethodsOpen] = createSignal(false);
-    const [rulesExpanded, setRulesExpanded] = createSignal(false);
-    const [aiPrivacyExpanded, setAiPrivacyExpanded] = createSignal(false);
-    const [integrationsExpanded, setIntegrationsExpanded] = createSignal(false);
-    const [mcpExpanded, setMcpExpanded] = createSignal(false);
-    // Accordion: only one top-level section open at a time. Opening a section
-    // closes the others; clicking the open one closes it. The nested
-    // "Advanced protection options" drawer is deliberately not part of this.
-    const sectionToggles: Array<[() => boolean, (value: boolean) => void]> = [
-      [rulesExpanded, setRulesExpanded],
-      [integrationsExpanded, setIntegrationsExpanded],
-      [mcpExpanded, setMcpExpanded],
-      [toolsExpanded, setToolsExpanded],
-      [connectMethodsOpen, setConnectMethodsOpen],
-      [aiPrivacyExpanded, setAiPrivacyExpanded],
-      [auditExpanded, setAuditExpanded],
-      [logsExpanded, setLogsExpanded],
-    ];
-    const toggleSection = (toggle: [() => boolean, (value: boolean) => void]): void => {
-      const open = !toggle[0]();
-      for (const [, set] of sectionToggles) set(false);
-      if (open) toggle[1](true);
-    };
+    // Sub-tab of the Global/project tabs: the only section card shown at a time.
+    // Persists across scope switches, just as the old accordion's open section did.
+    const [activeSubTab, setActiveSubTab] = createSignal<string>(SECTION_TABS[0].id);
     const [savePresetOpen, setSavePresetOpen] = createSignal(false);
     const [savePresetName, setSavePresetName] = createSignal("");
     // Redirect-hops field draft: null follows the saved config, a string means mid-edit.
@@ -1059,7 +1024,7 @@ export default Plugin.define({
     const [expandedMcpRows, setExpandedMcpRows] = createSignal<Set<string>>(new Set());
     const [activeTab, setActiveTab] = createSignal<string>("info");
     const [tabStatusState, setTabStatusState] = createSignal<
-      { dir: string; state: "loading" | "ok" | "error"; payload?: LeakGuardStatusPayload } | undefined
+      { dir: string; state: "loading" | "ok" | "error"; payload?: LeakGuardStatusPayload; error?: string } | undefined
     >(undefined);
 
     const knownProjects = () => collectKnownProjects(ctx);
@@ -1099,6 +1064,12 @@ export default Plugin.define({
       const view = tabStatusView();
       return view.state === "ready" ? view.payload : DEFAULT_STATUS;
     };
+    // The active project tab's last fetch error, shown verbatim in the error
+    // banner so the user sees the real reason (e.g. a rejected RPC) instead of a guess.
+    const tabStatusError = (): string | undefined => {
+      const ts = tabStatusState();
+      return ts?.dir === activeTab() && ts.state === "error" ? ts.error : undefined;
+    };
     const hasProjectOverrides = () => (status().projectOverrideKeys ?? []).length > 0;
     const openSettingsScope = (scope: string) => {
       setActiveTab(scope);
@@ -1123,19 +1094,23 @@ export default Plugin.define({
     // A per-project instance can blip while it starts or is busy; retry a couple of
     // times before surfacing the error so a transient failure doesn't stick until the
     // user presses Retry.
-    const refreshTabStatus = async (directory: string, attempt = 0) => {
+    let tabStatusSeq = 0;
+    const refreshTabStatus = async (directory: string, attempt = 0, seq = ++tabStatusSeq) => {
+      if (seq !== tabStatusSeq || activeTab() !== directory) return;
       const prev = tabStatusState();
       if (!prev || prev.dir !== directory) setTabStatusState({ dir: directory, state: "loading" });
       try {
         const next = (await rpc().status({}, rpcOptions(directory))) as LeakGuardStatusPayload;
+        if (seq !== tabStatusSeq || activeTab() !== directory) return;
         setTabStatusState({ dir: directory, state: "ok", payload: next });
-      } catch {
+      } catch (error) {
+        if (seq !== tabStatusSeq || activeTab() !== directory) return;
         if (attempt < 2) {
           await new Promise((resolve) => setTimeout(resolve, 400));
-          await refreshTabStatus(directory, attempt + 1);
+          await refreshTabStatus(directory, attempt + 1, seq);
           return;
         }
-        setTabStatusState({ dir: directory, state: "error" });
+        setTabStatusState({ dir: directory, state: "error", error: formatRpcError(error) });
       }
     };
 
@@ -1423,6 +1398,8 @@ export default Plugin.define({
               ? "info"
               : "global";
           if (activeTab() !== owningTab) setActiveTab(owningTab);
+          // Section entries land on their sub-tab so the revealed card is rendered.
+          if (SECTION_TABS.some((tab) => tab.id === target)) setActiveSubTab(target);
         }
         const s = () => displayedStatus();
         const isUnconfiguredProjectTab = () =>
@@ -1915,12 +1892,13 @@ export default Plugin.define({
           }
         };
 
+        // Primary scope tabs: deliberately larger than the section sub-tabs below.
         const scopeTabStyle = (active: boolean) => ({
           display: "inline-flex",
           "align-items": "center",
           gap: "6px",
-          padding: "7px 12px",
-          "font-size": "12px",
+          padding: "10px 16px",
+          "font-size": "14px",
           "font-weight": active ? "600" : "500",
           "line-height": "1.2",
           "white-space": "nowrap" as const,
@@ -1936,6 +1914,58 @@ export default Plugin.define({
           color: "inherit",
           opacity: active ? 1 : 0.72,
         });
+        // Section sub-tabs: smaller pills, clearly secondary to the scope tabs.
+        const subTabStyle = (active: boolean) => ({
+          display: "inline-flex",
+          "align-items": "center",
+          padding: "5px 11px",
+          "font-size": "12px",
+          "font-weight": active ? "600" : "500",
+          "line-height": "1.2",
+          "white-space": "nowrap" as const,
+          "flex-shrink": "0",
+          cursor: "pointer",
+          "border-radius": "999px",
+          border: active ? "1px solid var(--border-weak-base)" : "1px solid transparent",
+          background: active ? "var(--surface-raised-base, var(--surface-base))" : "transparent",
+          color: "inherit",
+          opacity: active ? 1 : 0.72,
+        });
+        const wheelToHorizontal = (e: WheelEvent & { currentTarget: HTMLDivElement }) => {
+          const el = e.currentTarget;
+          if (e.deltaY !== 0 && e.deltaX === 0 && el.scrollWidth > el.clientWidth) {
+            const prev = el.scrollLeft;
+            el.scrollLeft += e.deltaY;
+            if (el.scrollLeft !== prev) e.preventDefault();
+          }
+        };
+        const TabStepButton = (btnProps: {
+          label: string;
+          icon: "chevron-left" | "chevron-right";
+          disabled: boolean;
+          onClick: () => void;
+        }) => (
+          <button
+            type="button"
+            aria-label={btnProps.label}
+            disabled={btnProps.disabled}
+            onClick={btnProps.onClick}
+            style={{
+              display: "inline-flex",
+              "align-items": "center",
+              "justify-content": "center",
+              padding: "6px 8px",
+              border: "none",
+              background: "transparent",
+              color: "inherit",
+              cursor: btnProps.disabled ? "default" : "pointer",
+              opacity: btnProps.disabled ? 0.3 : 0.8,
+              "flex-shrink": 0,
+            }}
+          >
+            <ctx.ui.Icon name={btnProps.icon} size="small" />
+          </button>
+        );
         // shortcut: raw <button> because UiButtonProps has no role/aria-selected/style; move to ctx.ui.Button if it ever grows tab semantics.
         const ScopeTab = (tabProps: {
           active: boolean;
@@ -1950,11 +1980,12 @@ export default Plugin.define({
             style={scopeTabStyle(tabProps.active)}
             onClick={tabProps.onClick}
           >
-            <ctx.ui.Icon name={tabProps.icon} size="small" />
+            <ctx.ui.Icon name={tabProps.icon} size="normal" />
             <span>{tabProps.label}</span>
           </button>
         );
         let tablistRef: HTMLDivElement | undefined;
+        let subTablistRef: HTMLDivElement | undefined;
         const tabIds = () => ["info", "global", ...visibleProjects().map((p) => p.directory)];
         const activeTabIndex = () => {
           const idx = tabIds().indexOf(activeTab());
@@ -1966,6 +1997,18 @@ export default Plugin.define({
           if (nextIdx < 0 || nextIdx >= ids.length) return;
           selectTab(ids[nextIdx]);
           const tabs = tablistRef?.querySelectorAll?.('[role="tab"]');
+          const target = tabs?.[nextIdx] as HTMLElement | undefined;
+          target?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
+        };
+        const activeSubTabIndex = () => {
+          const idx = SECTION_TABS.findIndex((t) => t.id === activeSubTab());
+          return idx >= 0 ? idx : 0;
+        };
+        const stepSubTab = (delta: -1 | 1) => {
+          const nextIdx = activeSubTabIndex() + delta;
+          if (nextIdx < 0 || nextIdx >= SECTION_TABS.length) return;
+          setActiveSubTab(SECTION_TABS[nextIdx].id);
+          const tabs = subTablistRef?.querySelectorAll?.('[role="tab"]');
           const target = tabs?.[nextIdx] as HTMLElement | undefined;
           target?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
         };
@@ -1981,36 +2024,17 @@ export default Plugin.define({
               "border-bottom": "1px solid var(--border-weak-base)",
             }}
           >
-            <button
-              type="button"
-              aria-label="Previous tab"
+            <TabStepButton
+              label="Previous tab"
+              icon="chevron-left"
               disabled={activeTabIndex() <= 0}
               onClick={() => stepTab(-1)}
-              style={{
-                display: "inline-flex",
-                "align-items": "center",
-                "justify-content": "center",
-                padding: "6px 8px",
-                border: "none",
-                background: "transparent",
-                color: "inherit",
-                cursor: activeTabIndex() <= 0 ? "default" : "pointer",
-                opacity: activeTabIndex() <= 0 ? 0.3 : 0.8,
-                "flex-shrink": 0,
-              }}
-            >
-              <ctx.ui.Icon name="chevron-left" size="small" />
-            </button>
+            />
             <div
               ref={tablistRef}
               role="tablist"
               class="opencode-scope-tablist"
-              onWheel={(e) => {
-                if (e.deltaY !== 0 && e.deltaX === 0) {
-                  e.currentTarget.scrollLeft += e.deltaY;
-                  e.preventDefault();
-                }
-              }}
+              onWheel={wheelToHorizontal}
               style={{
                 display: "flex",
                 "align-items": "flex-end",
@@ -2047,26 +2071,12 @@ export default Plugin.define({
                 )}
               </For>
             </div>
-            <button
-              type="button"
-              aria-label="Next tab"
+            <TabStepButton
+              label="Next tab"
+              icon="chevron-right"
               disabled={activeTabIndex() >= tabIds().length - 1}
               onClick={() => stepTab(1)}
-              style={{
-                display: "inline-flex",
-                "align-items": "center",
-                "justify-content": "center",
-                padding: "6px 8px",
-                border: "none",
-                background: "transparent",
-                color: "inherit",
-                cursor: activeTabIndex() >= tabIds().length - 1 ? "default" : "pointer",
-                opacity: activeTabIndex() >= tabIds().length - 1 ? 0.3 : 0.8,
-                "flex-shrink": 0,
-              }}
-            >
-              <ctx.ui.Icon name="chevron-right" size="small" />
-            </button>
+            />
           </div>
         );
         return (
@@ -2370,7 +2380,11 @@ export default Plugin.define({
                         ui={ctx.ui}
                         icon="shield"
                         title="Leak Guard status unavailable"
-                        description="Could not load this project's Leak Guard status. Its OpenCode instance may not be running."
+                        description={
+                          tabStatusError()
+                            ? `Could not load this project's Leak Guard status: ${tabStatusError()}`
+                            : "Could not load this project's Leak Guard status."
+                        }
                         actions={
                           <ctx.ui.Button
                             variant="neutral"
@@ -2737,18 +2751,65 @@ export default Plugin.define({
               </div>
             </SettingsCard>
 
-            {/* 2. Data Leak Rules */}
-            <SettingsCard id="channel-policies">
-              <CardHeader
-                ui={ctx.ui}
-                icon="sliders"
-                title="Data Leak Rules"
-                description="Choose how OpenCode handles web searches, web links, external services, and notifications."
-                onTitleClick={() => toggleSection([rulesExpanded, setRulesExpanded])}
-                titleExpanded={rulesExpanded()}
+            {/* Section sub-tabs: the former collapsible sections, one card at a time.
+                shortcut: raw <button> because UiButtonProps has no role/aria-selected/style; same reason as ScopeTab. */}
+            <div style={{ display: "flex", "align-items": "center", gap: "4px" }}>
+              <TabStepButton
+                label="Previous section"
+                icon="chevron-left"
+                disabled={activeSubTabIndex() <= 0}
+                onClick={() => stepSubTab(-1)}
               />
+              <div
+                ref={subTablistRef}
+                role="tablist"
+                class="opencode-scope-tablist"
+                onWheel={wheelToHorizontal}
+                style={{
+                  display: "flex",
+                  "align-items": "center",
+                  gap: "4px",
+                  flex: "1 1 auto",
+                  "min-width": 0,
+                  "flex-wrap": "nowrap",
+                  "overflow-x": "auto",
+                  "overflow-y": "hidden",
+                  "scrollbar-width": "none",
+                  "padding-top": "2px",
+                }}
+              >
+                <For each={SECTION_TABS}>
+                  {(tab) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeSubTab() === tab.id}
+                      style={subTabStyle(activeSubTab() === tab.id)}
+                      onClick={() => setActiveSubTab(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  )}
+                </For>
+              </div>
+              <TabStepButton
+                label="Next section"
+                icon="chevron-right"
+                disabled={activeSubTabIndex() >= SECTION_TABS.length - 1}
+                onClick={() => stepSubTab(1)}
+              />
+            </div>
 
-              <Show when={rulesExpanded()}>
+            {/* 2. Data Leak Rules */}
+            <Show when={activeSubTab() === "channel-policies"}>
+              <SettingsCard id="channel-policies">
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="sliders"
+                  title="Data Leak Rules"
+                  description="Choose how OpenCode handles web searches, web links, external services, and notifications."
+                />
+
                 <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
               <SettingRow
                 ui={ctx.ui}
@@ -2891,20 +2952,18 @@ export default Plugin.define({
                 />
               </SettingRow>
                 </div>
-              </Show>
-            </SettingsCard>
+              </SettingsCard>
+            </Show>
 
             {/* 3. Provider integrations */}
-            <SettingsCard id="integrations">
-              <CardHeader
-                ui={ctx.ui}
-                icon="extensions"
-                title="Provider integrations"
-                description="Turn third-party service integrations on or off."
-                onTitleClick={() => toggleSection([integrationsExpanded, setIntegrationsExpanded])}
-                titleExpanded={integrationsExpanded()}
-              />
-              <Show when={integrationsExpanded()}>
+            <Show when={activeSubTab() === "integrations"}>
+              <SettingsCard id="integrations">
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="extensions"
+                  title="Provider integrations"
+                  description="Turn third-party service integrations on or off."
+                />
                 <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
 
               <Show
@@ -3135,27 +3194,25 @@ export default Plugin.define({
                 </div>
               </Show>
                 </div>
-              </Show>
-            </SettingsCard>
+              </SettingsCard>
+            </Show>
 
             {/* 4. MCP servers */}
-            <SettingsCard id="mcp-servers">
-              <CardHeader
-                ui={ctx.ui}
-                icon="mcp"
-                title="MCP servers"
-                description="Turn MCP servers on or off."
-                badge={
-                  !sameStringList(cfg().mcp.disabledIds, selectedPresetConfig().mcp.disabledIds) ||
-                  !sameStringList(cfg().mcp.sandboxedIds, selectedPresetConfig().mcp.sandboxedIds) ||
-                  !sameDomainMap(cfg().mcp.sandboxAllowedDomains, selectedPresetConfig().mcp.sandboxAllowedDomains)
-                    ? { tone: "caution", label: "Modified from preset" }
-                    : undefined
-                }
-                onTitleClick={() => toggleSection([mcpExpanded, setMcpExpanded])}
-                titleExpanded={mcpExpanded()}
-              />
-              <Show when={mcpExpanded()}>
+            <Show when={activeSubTab() === "mcp-servers"}>
+              <SettingsCard id="mcp-servers">
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="mcp"
+                  title="MCP servers"
+                  description="Turn MCP servers on or off."
+                  badge={
+                    !sameStringList(cfg().mcp.disabledIds, selectedPresetConfig().mcp.disabledIds) ||
+                    !sameStringList(cfg().mcp.sandboxedIds, selectedPresetConfig().mcp.sandboxedIds) ||
+                    !sameDomainMap(cfg().mcp.sandboxAllowedDomains, selectedPresetConfig().mcp.sandboxAllowedDomains)
+                      ? { tone: "caution", label: "Modified from preset" }
+                      : undefined
+                  }
+                />
                 <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
                   <Show
                     when={
@@ -3447,26 +3504,24 @@ export default Plugin.define({
                     </div>
                   </Show>
                 </div>
-              </Show>
-            </SettingsCard>
+              </SettingsCard>
+            </Show>
 
             {/* 5. Agent tools */}
-            <SettingsCard id="agent-tools">
-              <CardHeader
-                ui={ctx.ui}
-                icon="terminal"
-                title="Agent tools"
-                description="Turn tools on or off for the agent, and mark which ones count as web or code search so the Web & code search rule applies to them."
-                badge={
-                  !sameStringList(cfg().websearch.blockedTools, selectedPresetConfig().websearch.blockedTools) ||
-                  !sameStringList(cfg().agents.disabledTools, selectedPresetConfig().agents.disabledTools)
-                    ? { tone: "caution", label: "Modified from preset" }
-                    : undefined
-                }
-                onTitleClick={() => toggleSection([toolsExpanded, setToolsExpanded])}
-                titleExpanded={toolsExpanded()}
-              />
-              <Show when={toolsExpanded()}>
+            <Show when={activeSubTab() === "agent-tools"}>
+              <SettingsCard id="agent-tools">
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="terminal"
+                  title="Agent tools"
+                  description="Turn tools on or off for the agent, and mark which ones count as web or code search so the Web & code search rule applies to them."
+                  badge={
+                    !sameStringList(cfg().websearch.blockedTools, selectedPresetConfig().websearch.blockedTools) ||
+                    !sameStringList(cfg().agents.disabledTools, selectedPresetConfig().agents.disabledTools)
+                      ? { tone: "caution", label: "Modified from preset" }
+                      : undefined
+                  }
+                />
                 <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
                   <ToolAccessList
                     tools={toolOptions}
@@ -3507,28 +3562,26 @@ export default Plugin.define({
                     }
                   />
                 </div>
-              </Show>
-            </SettingsCard>
+              </SettingsCard>
+            </Show>
 
             {/* 6. Connection methods */}
-            <SettingsCard id="connection-methods">
-              <CardHeader
-                ui={ctx.ui}
-                icon="key"
-                title="Connection methods"
-                description="Control which authentication and connection methods OpenCode integrations can offer."
-                badge={
-                  !sameStringList(
-                    cfg().integrations.disabledConnectMethods,
-                    selectedPresetConfig().integrations.disabledConnectMethods,
-                  )
-                    ? { tone: "caution", label: "Modified from preset" }
-                    : undefined
-                }
-                onTitleClick={() => toggleSection([connectMethodsOpen, setConnectMethodsOpen])}
-                titleExpanded={connectMethodsOpen()}
-              />
-              <Show when={connectMethodsOpen()}>
+            <Show when={activeSubTab() === "connection-methods"}>
+              <SettingsCard id="connection-methods">
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="key"
+                  title="Connection methods"
+                  description="Control which authentication and connection methods OpenCode integrations can offer."
+                  badge={
+                    !sameStringList(
+                      cfg().integrations.disabledConnectMethods,
+                      selectedPresetConfig().integrations.disabledConnectMethods,
+                    )
+                      ? { tone: "caution", label: "Modified from preset" }
+                      : undefined
+                  }
+                />
                 <div style={{ "padding-top": "8px" }}>
                   <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
                     <ToggleAllRow
@@ -3591,22 +3644,19 @@ export default Plugin.define({
                     </For>
                   </div>
                 </div>
-              </Show>
-            </SettingsCard>
+              </SettingsCard>
+            </Show>
 
             {/* 7. AI Privacy & Secret Scanning */}
-            <SettingsCard id="ai-privacy">
-              <CardHeader
-                ui={ctx.ui}
-                icon="key"
-                title="AI Privacy & Secret Scanning"
-                badge={{ ...secretScanStatus(), dot: true }}
-                description="Protects API keys, passwords, and private tokens before anything is sent to an AI model."
-                onTitleClick={() => toggleSection([aiPrivacyExpanded, setAiPrivacyExpanded])}
-                titleExpanded={aiPrivacyExpanded()}
-              />
-
-              <Show when={aiPrivacyExpanded()}>
+            <Show when={activeSubTab() === "ai-privacy"}>
+              <SettingsCard id="ai-privacy">
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="key"
+                  title="AI Privacy & Secret Scanning"
+                  badge={{ ...secretScanStatus(), dot: true }}
+                  description="Protects API keys, passwords, and private tokens before anything is sent to an AI model."
+                />
                 <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
               <SettingRow
                 ui={ctx.ui}
@@ -3741,31 +3791,16 @@ export default Plugin.define({
                 </div>
               </Show>
 
-              {/* Advanced leak guard options */}
-              <div style={{ "padding-top": "10px", "border-top": "1px solid var(--border-weak-base)" }}>
-                <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
-                  <ctx.ui.Button
-                    variant="ghost"
-                    size="small"
-                    icon={advancedOpen() ? "chevron-down" : "chevron-right"}
-                    onClick={() => setAdvancedOpen((prev) => !prev)}
-                  >
-                    Advanced protection options
-                  </ctx.ui.Button>
-                  <Show
-                    when={
-                      cfg().webfetch.blockPrivateIps !== selectedPresetConfig().webfetch.blockPrivateIps ||
-                      cfg().skills.mode !== selectedPresetConfig().skills.mode ||
-                      !sameStringList(cfg().skills.allowedIds, selectedPresetConfig().skills.allowedIds) ||
-                      !sameStringList(cfg().llmGuard.customPatterns, selectedPresetConfig().llmGuard.customPatterns)
-                    }
-                  >
-                    <StatusBadge tone="caution" label="Modified from preset" />
-                  </Show>
-                </div>
-
-                <Show when={advancedOpen()}>
-                  <div style={{ display: "flex", "flex-direction": "column", gap: "10px", "margin-top": "10px" }}>
+              {/* Advanced leak guard options: always visible, no drawer toggle */}
+              <div
+                style={{
+                  display: "flex",
+                  "flex-direction": "column",
+                  gap: "10px",
+                  "padding-top": "10px",
+                  "border-top": "1px solid var(--border-weak-base)",
+                }}
+              >
                     <SettingRow
                       ui={ctx.ui}
                       title="Block private network IPs in WebFetch"
@@ -3862,26 +3897,21 @@ export default Plugin.define({
                         onChange={(checked) => void handleLoadProjectConfigToggle(checked)}
                       />
                     </SettingRow>
-                  </div>
-                </Show>
               </div>
-                </div>
-              </Show>
-            </SettingsCard>
+              </div>
+              </SettingsCard>
+            </Show>
 
             {/* 8. OpenCode Security Check (Hardening Audit) */}
+            <Show when={activeSubTab() === "security-check"}>
               <SettingsCard id="security-check">
-              <CardHeader
-                ui={ctx.ui}
-                icon="checklist"
-                title="OpenCode Security Check"
-                badge={{ ...auditStatus(), dot: true }}
-                description="Checks opencode.json for risky settings and shows findings to review."
-                onTitleClick={() => toggleSection([auditExpanded, setAuditExpanded])}
-                titleExpanded={auditExpanded()}
-              />
-
-              <Show when={auditExpanded()}>
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="checklist"
+                  title="OpenCode Security Check"
+                  badge={{ ...auditStatus(), dot: true }}
+                  description="Checks opencode.json for risky settings and shows findings to review."
+                />
                 <div style={{ "padding-top": "8px", "border-top": "1px solid var(--border-weak-base)" }}>
                   <Show when={audit().globalConfigPath}>
                     <div
@@ -3994,21 +4024,18 @@ export default Plugin.define({
                     </div>
                   </Show>
                 </div>
-              </Show>
-            </SettingsCard>
+              </SettingsCard>
+            </Show>
 
-            {/* 9. Activity Log (consistent collapsible card across all 3 plugins) */}
-            <SettingsCard>
-              <CardHeader
-                ui={ctx.ui}
-                icon="console"
-                title="Activity Log"
-                badge={{ tone: "neutral", label: `${logs()?.entries.length ?? 0} events` }}
-                onTitleClick={() => toggleSection([logsExpanded, setLogsExpanded])}
-                titleExpanded={logsExpanded()}
-              />
-
-              <Show when={logsExpanded()}>
+            {/* 9. Activity Log */}
+            <Show when={activeSubTab() === "activity-log"}>
+              <SettingsCard id="activity-log">
+                <CardHeader
+                  ui={ctx.ui}
+                  icon="console"
+                  title="Activity Log"
+                  badge={{ tone: "neutral", label: `${logs()?.entries.length ?? 0} events` }}
+                />
                 <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
                   <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
                     <SegmentedControl
@@ -4102,8 +4129,8 @@ export default Plugin.define({
                     </Show>
                   </div>
                 </div>
-              </Show>
-            </SettingsCard>
+              </SettingsCard>
+            </Show>
 
             </Show>
             </Show>

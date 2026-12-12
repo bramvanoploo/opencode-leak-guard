@@ -32,7 +32,7 @@ function collectText(node: unknown): string {
   return "";
 }
 
-/** Click the collapsible-section title row (a raw <button>) whose subtree contains `titleText`. */
+/** Click the tab button (section sub-tab or any raw <button>) whose subtree contains `titleText`. */
 function clickSectionTitle(rawClicks: RawClick[], titleText: string) {
   const entry = rawClicks.find((rc) => collectText(rc.el).includes(titleText));
   assert.ok(entry, `expected a clickable section title containing "${titleText}"`);
@@ -68,8 +68,10 @@ async function withMockedGuiModule(
   ) => Promise<void>,
 ) {
   const rawClicks: RawClick[] = [];
-  // Solid compiles onClick on plain elements to a delegated `el.$$click` handler
-  // (not addEventListener), so rawClicks misses them. Capture those separately.
+  // Solid compiles onClick on plain elements two ways: property-access handlers
+  // use addEventListener, inline closures use a delegated `el.$$click`. Both are
+  // recorded in rawClicks; clickDelegates keeps only the delegated ones for tests
+  // that need to tell them apart.
   const clickDelegates: RawClick[] = [];
   const Module = require("node:module");
   const originalLoad = Module._load;
@@ -107,13 +109,19 @@ async function withMockedGuiModule(
             delete style[k];
           },
         };
+        const attrs: Record<string, string> = {};
         const node: Record<string, unknown> = {
           nodeType: 1,
           ...(html !== undefined ? { html } : {}),
           children,
           style,
-          setAttribute: () => {},
-          removeAttribute: () => {},
+          attrs,
+          setAttribute: (k: string, v: string) => {
+            attrs[k] = String(v);
+          },
+          removeAttribute: (k: string) => {
+            delete attrs[k];
+          },
           addEventListener: () => {},
         };
         let delegatedClick: ((e?: unknown) => void) | undefined;
@@ -121,7 +129,10 @@ async function withMockedGuiModule(
           get: () => delegatedClick,
           set: (fn: (e?: unknown) => void) => {
             delegatedClick = fn;
-            if (fn) clickDelegates.push({ el: node, handler: fn });
+            if (fn) {
+              clickDelegates.push({ el: node, handler: fn });
+              rawClicks.push({ el: node, handler: fn });
+            }
           },
           configurable: true,
         });
@@ -172,7 +183,11 @@ async function withMockedGuiModule(
           return val;
         },
         setStyleProperty: () => {},
-        setAttribute: () => {},
+        setAttribute: (el: unknown, name: string, value: unknown) => {
+          if (el && typeof el === "object" && "setAttribute" in el) {
+            (el as { setAttribute: (k: string, v: string) => void }).setAttribute(name, String(value));
+          }
+        },
         addEventListener: (el: unknown, type: string, handler: (e?: unknown) => void) => {
           if (type === "click") rawClicks.push({ el, handler });
         },
@@ -196,7 +211,7 @@ async function withMockedGuiModule(
 
 function createHarness(
   options: {
-    statusImpl?: () => Promise<LeakGuardStatusPayload>;
+    statusImpl?: (input?: unknown, opts?: unknown) => Promise<LeakGuardStatusPayload>;
     sessions?: { current?: () => unknown; list?: () => unknown[] };
     projectConfigCount?: number;
     loadProjectConfig?: boolean;
@@ -373,11 +388,12 @@ describe("gui bundle", () => {
       assert.ok(tree.includes("OpenCode Security Check"));
       assert.ok(!tree.includes("Display & Controls"));
 
-      // AI Privacy is collapsed by default; expand it to reach the local-only switch.
+      // AI Privacy is not the default sub-tab; open it to reach the local-only switch.
       // renderedUi is NOT cleared here: the later "Open leak-guard.json" assertion needs the
       // Display & Controls components captured by the info-tab render above.
       clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      // Re-render without a target: the scope tab persists and the clicked sub-tab sticks.
+      h.addedSettingsPages[0]!.render();
 
       const localOnlySwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Local-only AI models",
@@ -940,22 +956,12 @@ describe("gui bundle", () => {
       mod.default.setup(h.buildCtx(tokens));
       await new Promise((r) => setTimeout(r, 15));
 
-      // The master switch lives in the Advanced protection options drawer.
-      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
-      // AI Privacy is collapsed by default; expand it to reach the drawer toggle.
-      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
-      h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
-      const drawer = h.renderedUi.find(
-        (c) => c.ui === "Button" && c.props.children === "Advanced protection options",
-      );
-      assert.ok(drawer, "advanced drawer toggle renders");
-      (drawer!.props.onClick as () => void)();
+      // The master switch lives in the AI Privacy section, always visible.
       h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
       const toggle = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Load project leak-guard.json",
       );
-      assert.ok(toggle, "Advanced protection options shows the project-management toggle");
+      assert.ok(toggle, "AI Privacy shows the project-management toggle without any drawer");
       assert.equal(toggle!.props.checked, true);
 
       // Project scope tabs are visible while management is on.
@@ -993,16 +999,6 @@ describe("gui bundle", () => {
       assert.equal(folderTabs.length, 0, "no project scope tabs when management is off");
 
       // The master switch itself stays reachable so it can be re-enabled.
-      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
-      // AI Privacy is collapsed by default; expand it to reach the drawer toggle.
-      clickSectionTitle(rawClicks, "AI Privacy & Secret Scanning");
-      h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
-      const drawer = h.renderedUi.find(
-        (c) => c.ui === "Button" && c.props.children === "Advanced protection options",
-      );
-      assert.ok(drawer, "advanced drawer toggle renders");
-      (drawer!.props.onClick as () => void)();
       h.addedSettingsPages[0]!.render({ target: "ai-privacy" });
       const toggle = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Load project leak-guard.json",
@@ -1129,11 +1125,11 @@ describe("gui bundle", () => {
       // Global tab: the combined list has Enabled + Search switches per tool. The
       // default balanced config treats websearch + codesearch as search, disables nothing.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      // Collapsible sections are collapsed by default; the accordion keeps only
-      // one open at a time, so exercise each section's controls before opening the next.
+      // Sub-tabs show one section at a time; exercise each section's controls
+      // before switching to the next.
       clickSectionTitle(rawClicks, "Data Leak Rules");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       assert.ok(findText("Maximum redirect hops"), "redirect limit editor renders on Global tab");
 
       // Redirect limit: an out-of-range Enter saves nothing; a valid value saves.
@@ -1153,10 +1149,10 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 10));
       assert.equal(h.statusPayload.config.webfetch.maxRedirects, 10, "valid redirect value is saved");
 
-      // Accordion: opening Agent tools closes Data Leak Rules.
+      // Sub-tabs: opening Agent tools closes Data Leak Rules.
       clickSectionTitle(rawClicks, "Agent tools");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       const searchToggle = findSwitch("Use websearch for web or code search");
       assert.ok(searchToggle, "search switch renders on Global tab");
       assert.equal(searchToggle!.props.checked, true);
@@ -1205,7 +1201,7 @@ describe("gui bundle", () => {
       // Filter narrows the list to matching tools, then clears again.
       (findText("Filter tools")!.props.onInput as (v: string) => void)("bash");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       assert.ok(findSwitch("bash enabled"), "matching tool still listed after filter");
       assert.ok(!findSwitch("websearch enabled"), "non-matching tool filtered out");
       (findText("Filter tools")!.props.onInput as (v: string) => void)("");
@@ -1218,7 +1214,7 @@ describe("gui bundle", () => {
       h.addedSettingsPages[0]!.render();
       assert.ok(findSwitch("Use websearch for web or code search"), "search switch renders on Project tab");
       assert.ok(findSwitch("bash enabled"), "enabled switch renders on Project tab");
-      // Accordion: reopening Data Leak Rules closes Agent tools, so the redirect
+      // Sub-tabs: reopening Data Leak Rules closes Agent tools, so the redirect
       // editor gets its own render on the Project tab.
       clickSectionTitle(rawClicks, "Data Leak Rules");
       h.renderedUi.length = 0;
@@ -1254,10 +1250,10 @@ describe("gui bundle", () => {
 
       // Global tab: toggle context7 OFF -> adds to global disabledIds.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      // Provider integrations is collapsed by default; expand it to reach the integration toggles.
+      // Provider integrations is not the default sub-tab; open it to reach the integration toggles.
       clickSectionTitle(rawClicks, "Provider integrations");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       const globalSwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Allow integration context7",
       );
@@ -1276,7 +1272,7 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 10));
       assert.ok(h.statusPayload.config.integrations.connectDisabledIds.includes("github"));
 
-      // Global tab: Connection methods is collapsed by default; expand it and toggle OAuth.
+      // Global tab: Connection methods is another sub-tab; open it and toggle OAuth.
       assert.equal(
         h.renderedUi.find(
           (c) => c.ui === "Switch" && c.props.label === "Allow connect method OAuth sign-in",
@@ -1285,7 +1281,7 @@ describe("gui bundle", () => {
       );
       clickSectionTitle(rawClicks, "Connection methods");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       await new Promise((r) => setTimeout(r, 10));
 
       const oauthMethodSwitch = h.renderedUi.find(
@@ -1296,7 +1292,7 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 10));
       assert.ok(h.statusPayload.config.integrations.disabledConnectMethods.includes("oauth"));
 
-      // Accordion: Connection methods closed Provider integrations; reopen it so the
+      // Sub-tabs: Connection methods closed Provider integrations; reopen it so the
       // per-project integration toggle below renders.
       clickSectionTitle(rawClicks, "Provider integrations");
 
@@ -1319,7 +1315,7 @@ describe("gui bundle", () => {
     });
   });
 
-  it("renders MCP server toggles collapsed by default and updates mcp.disabledIds", async () => {
+  it("renders MCP server toggles on their sub-tab and updates mcp.disabledIds", async () => {
     await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
@@ -1331,7 +1327,7 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      // MCP servers section is collapsed by default: no toggles render yet.
+      // MCP servers is not the default sub-tab: no toggles render yet.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       assert.equal(
         h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa"),
@@ -1340,12 +1336,12 @@ describe("gui bundle", () => {
 
       clickSectionTitle(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       const mcpSwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa",
       );
-      assert.ok(mcpSwitch, "MCP server toggle renders after expanding");
+      assert.ok(mcpSwitch, "MCP server toggle renders after opening the sub-tab");
       assert.equal(mcpSwitch.props.checked, true, "MCP servers are on by default");
 
       (mcpSwitch.props.onChange as (checked: boolean) => void)(false);
@@ -1366,11 +1362,11 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      // Render once so the collapsible title rows register their click handlers.
+      // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       clickSectionTitle(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
       assert.ok(turnOff, "MCP toggle-all-off button renders");
@@ -1399,11 +1395,11 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      // Render once so the collapsible title registers, then expand.
+      // Render once so the sub-tab buttons register, then open the MCP servers sub-tab.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       clickSectionTitle(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       const sandboxSwitch = h.renderedUi.find(
         (c) => c.ui === "Switch" && c.props.label === "Sandbox MCP server exa",
@@ -1418,7 +1414,7 @@ describe("gui bundle", () => {
 
       // Toggle-all-sandboxes buttons act on the whole local list.
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       const sandboxAll = h.renderedUi.find(
         (c) => c.ui === "Button" && c.props.children === "Sandbox all local servers",
       );
@@ -1451,11 +1447,11 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      // Render once so the collapsible title registers, then expand the section.
+      // Render once so the sub-tab buttons register, then open the MCP servers sub-tab.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       clickSectionTitle(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       // Local servers lead the list, each group alphabetical: exa, github (local),
       // then remote-srv (remote).
@@ -1478,7 +1474,7 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 10));
 
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       // Only the sandboxed LOCAL server (exa) gets an expand chevron. github is
       // local but unsandboxed; remote-srv is remote — neither is expandable.
@@ -1501,7 +1497,7 @@ describe("gui bundle", () => {
       (expandExa.props.onClick as () => void)();
       await new Promise((r) => setTimeout(r, 10));
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       const addInput = h.renderedUi.find(
         (c) => c.ui === "TextInput" && c.props.label === "Add network allowlist for exa",
@@ -1519,7 +1515,7 @@ describe("gui bundle", () => {
     });
   });
 
-  it("keeps only one top-level section open at a time", async () => {
+  it("shows one section card at a time and switches on sub-tab clicks", async () => {
     await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
       const mod = loadGui();
       const h = createHarness();
@@ -1528,38 +1524,110 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      clickSectionTitle(rawClicks, "Data Leak Rules");
-      h.renderedUi.length = 0;
+      // Data Leak Rules is the default sub-tab: its card renders.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       assert.ok(
         h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Maximum redirect hops"),
-        "Data Leak Rules content renders after expanding",
+        "Data Leak Rules content renders on the default sub-tab",
       );
 
-      // Opening another section closes the first.
+      // Switching sub-tabs shows the other section's card and hides this one.
       clickSectionTitle(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       assert.ok(
         h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa"),
-        "MCP servers content renders after expanding",
+        "MCP servers content renders after switching sub-tab",
       );
       assert.equal(
         h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Maximum redirect hops"),
         undefined,
-        "Data Leak Rules closed when MCP servers opened",
+        "Data Leak Rules hidden while the MCP servers sub-tab is active",
       );
 
-      // Clicking the open section again still closes it.
-      clickSectionTitle(rawClicks, "MCP servers");
-      h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
-      assert.equal(
-        h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa"),
-        undefined,
-        "MCP servers closed when clicked again",
+      // Previous/Next section arrow buttons step through sub-tabs like the main scope tab bar.
+      const prevSection = rawClicks.find(
+        (rc) => (rc.el as { attrs?: Record<string, string> }).attrs?.["aria-label"] === "Previous section",
       );
+      const nextSection = rawClicks.find(
+        (rc) => (rc.el as { attrs?: Record<string, string> }).attrs?.["aria-label"] === "Next section",
+      );
+      assert.ok(prevSection && nextSection, "sub-tab bar renders Previous/Next section arrow buttons");
+      prevSection.handler(); // MCP servers -> Provider integrations
+      h.renderedUi.length = 0;
+      const prevTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(prevTree.includes("Turn third-party service integrations on or off."), "Previous arrow steps to Provider integrations");
+      nextSection.handler(); // Provider integrations -> MCP servers
+      h.renderedUi.length = 0;
+      h.addedSettingsPages[0]!.render();
+      assert.ok(
+        h.renderedUi.find((c) => c.ui === "Switch" && c.props.label === "Allow MCP server exa"),
+        "Next arrow steps back to MCP servers",
+      );
+    });
+  });
+
+  it("shows the RPC error when a project tab fails and ignores stale retries after switching tabs", async () => {
+    await withMockedGuiModule(async (loadGui, tokens, rawClicks) => {
+      const mod = loadGui();
+      const h = createHarness({
+        sessions: {
+          current: () => ({ directory: "/proj" }),
+          list: () => [
+            { location: { directory: "/proj-broken", project: { directory: "/proj-broken", name: "broken-proj" } } },
+            { location: { directory: "/proj-ok", project: { directory: "/proj-ok", name: "ok-proj" } } },
+          ],
+        },
+        statusImpl: async (_input, opts) => {
+          const dir = (opts as { location?: { directory?: string } } | undefined)?.location?.directory;
+          if (dir === "/proj-broken") throw new Error("connection refused");
+          return h.statusPayload;
+        },
+      });
+
+      await mod.default.setup(h.buildCtx(tokens) as never);
+      await new Promise((r) => setTimeout(r, 15));
+      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+
+      // Click the failing project tab, then switch to the healthy project tab while retries are pending.
+      clickSectionTitle(rawClicks, "broken-proj");
+      await new Promise((r) => setTimeout(r, 60));
+      clickSectionTitle(rawClicks, "ok-proj");
+      await new Promise((r) => setTimeout(r, 30));
+      const okTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(okTree.includes("Enable Leak Guard"), "healthy project tab renders its hero");
+
+      // Wait past broken-proj's retry window (2 × 400ms): stale retries must not blank out ok-proj.
+      await new Promise((r) => setTimeout(r, 900));
+      const stillOkTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(stillOkTree.includes("Enable Leak Guard"), "stale retry did not overwrite the active project tab");
+      assert.ok(!stillOkTree.includes("Loading this project"), "active project tab did not drop back to loading");
+
+      // Stay on broken-proj through its retries: the real RPC error message renders in the banner.
+      clickSectionTitle(rawClicks, "broken-proj");
+      await new Promise((r) => setTimeout(r, 900));
+      const errorTree = JSON.stringify(h.addedSettingsPages[0]!.render());
+      assert.ok(errorTree.includes("Leak Guard status unavailable"), "unavailable banner renders after retries fail");
+      assert.ok(
+        errorTree.includes("Could not load this project's Leak Guard status: connection refused"),
+        "banner displays the formatted RPC error",
+      );
+    });
+  });
+
+  it("settings-search targets open their sub-tab on the Global tab", async () => {
+    await withMockedGuiModule(async (loadGui, tokens) => {
+      const mod = loadGui();
+      const h = createHarness();
+
+      await mod.default.setup(h.buildCtx(tokens));
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Jumping to the "AI privacy" search entry lands on Global with that sub-tab open.
+      const tree = JSON.stringify(h.addedSettingsPages[0]!.render({ target: "ai-privacy" }));
+      assert.ok(tree.includes("Scan outgoing prompts for secrets"), "AI Privacy card renders for its search target");
+      assert.ok(!tree.includes("Maximum redirect hops"), "other sections stay hidden");
+      assert.ok(!tree.includes("Display & Controls"), "info-tab sections stay hidden");
     });
   });
 
@@ -1576,7 +1644,7 @@ describe("gui bundle", () => {
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       clickSectionTitle(rawClicks, "MCP servers");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       // Sandbox exa so its row becomes expandable.
       const sandboxSwitch = h.renderedUi.find(
@@ -1587,7 +1655,7 @@ describe("gui bundle", () => {
       await new Promise((r) => setTimeout(r, 10));
 
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       // Click the row's title text -> panel opens. (The title span is the first
       // delegated-click element containing the server name.)
@@ -1596,7 +1664,7 @@ describe("gui bundle", () => {
       titleClick.handler();
       await new Promise((r) => setTimeout(r, 10));
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       assert.ok(
         h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Add network allowlist for exa"),
         "title click opens the allowlist panel",
@@ -1610,7 +1678,7 @@ describe("gui bundle", () => {
       subtitleClick.handler();
       await new Promise((r) => setTimeout(r, 10));
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
       assert.equal(
         h.renderedUi.find((c) => c.ui === "TextInput" && c.props.label === "Add network allowlist for exa"),
         undefined,
@@ -1633,11 +1701,11 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      // Render once so the collapsible title rows register their click handlers.
+      // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       clickSectionTitle(rawClicks, "Provider integrations");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
       assert.ok(turnOff, "integration toggle-all-off button renders");
@@ -1668,11 +1736,11 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      // Render once so the collapsible title rows register their click handlers.
+      // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       clickSectionTitle(rawClicks, "Agent tools");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
       assert.ok(turnOff, "agent tools toggle-all-off button renders");
@@ -1696,11 +1764,11 @@ describe("gui bundle", () => {
       await mod.default.setup(h.buildCtx(tokens) as never);
       await new Promise((r) => setTimeout(r, 10));
 
-      // Render once so the collapsible title rows register their click handlers.
+      // Render once so the sub-tab buttons register their click handlers.
       h.addedSettingsPages[0]!.render({ target: "channel-policies" });
       clickSectionTitle(rawClicks, "Connection methods");
       h.renderedUi.length = 0;
-      h.addedSettingsPages[0]!.render({ target: "channel-policies" });
+      h.addedSettingsPages[0]!.render();
 
       const turnOff = h.renderedUi.find((c) => c.ui === "Button" && c.props.children === "Turn all off");
       assert.ok(turnOff, "connection methods toggle-all-off button renders");
